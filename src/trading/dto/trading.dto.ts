@@ -92,6 +92,26 @@ export class UpdateBotConfigDto {
   @IsOptional()
   @IsUrl({ protocols: ['https'], require_protocol: true })
   notifyWebhookUrl?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  notifyOnOpen?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  notifyOnBreakeven?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  notifyOnClose?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  notifyOnCircuitBreaker?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  notifyDailySummary?: boolean;
 }
 
 export class TransferWalletDto {

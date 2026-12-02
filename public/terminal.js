@@ -16,6 +16,12 @@
     ema20Series: null,
     ema50Series: null,
     priceLines: [],
+    rChart: null,
+    rBotSeries: null,
+    rShadowSeries: null,
+    replayChart: null,
+    replayBotSeries: null,
+    replayShadowSeries: null,
   };
 
   const I18N = {
@@ -168,6 +174,12 @@
         state.chart.applyOptions({ width: container.clientWidth, height: container.clientHeight });
       }, 20);
     }
+    if (pageName === 'stats') {
+      setTimeout(() => {
+        ensureDualRCharts();
+        renderRCurves();
+      }, 30);
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
@@ -176,19 +188,68 @@
     localStorage.setItem('gq_theme', state.theme);
     const dict = I18N[state.lang];
     $('btn-theme').textContent = state.theme === 'dark' ? dict.themeLight : dict.themeDark;
-    if (state.chart) {
-      const dark = state.theme === 'dark';
-      state.chart.applyOptions({
-        layout: {
-          background: { color: dark ? '#1c1e22' : '#ffffff' },
-          textColor: dark ? '#a3a6ab' : '#5d6166',
-        },
-        grid: {
-          vertLines: { color: dark ? '#2a2d33' : '#ecebe5' },
-          horzLines: { color: dark ? '#2a2d33' : '#ecebe5' },
-        },
-      });
+    const dark = state.theme === 'dark';
+    const chartTheme = {
+      layout: {
+        background: { color: dark ? '#1c1e22' : '#ffffff' },
+        textColor: dark ? '#a3a6ab' : '#5d6166',
+      },
+      grid: {
+        vertLines: { color: dark ? '#2a2d33' : '#ecebe5' },
+        horzLines: { color: dark ? '#2a2d33' : '#ecebe5' },
+      },
+    };
+    if (state.chart) state.chart.applyOptions(chartTheme);
+    if (state.rChart) state.rChart.applyOptions(chartTheme);
+    if (state.replayChart) state.replayChart.applyOptions(chartTheme);
+  }
+
+  function createMiniLineChart(containerId) {
+    const el = $(containerId);
+    if (!el) return null;
+    const dark = state.theme === 'dark';
+    const chart = LightweightCharts.createChart(el, {
+      width: Math.max(el.clientWidth, 300),
+      height: el.clientHeight || 220,
+      layout: {
+        background: { color: dark ? '#1c1e22' : '#ffffff' },
+        textColor: dark ? '#a3a6ab' : '#5d6166',
+        fontFamily: 'IBM Plex Mono, monospace',
+      },
+      grid: {
+        vertLines: { color: dark ? '#2a2d33' : '#ecebe5' },
+        horzLines: { color: dark ? '#2a2d33' : '#ecebe5' },
+      },
+      timeScale: { timeVisible: true, secondsVisible: false },
+      rightPriceScale: { borderColor: dark ? '#33363c' : '#dddcd5' },
+    });
+    const botSeries = chart.addLineSeries({ color: '#2d7a57', lineWidth: 2, title: 'Bot (R)' });
+    const shadowSeries = chart.addLineSeries({ color: '#8a8e94', lineWidth: 1.5, lineStyle: 2, title: 'Random (R)' });
+    const ro = new ResizeObserver(() => {
+      if (el.clientWidth > 0) chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
+    });
+    ro.observe(el);
+    return { chart, botSeries, shadowSeries };
+  }
+
+  function ensureDualRCharts() {
+    if (!state.rChart) {
+      const created = createMiniLineChart('r-curve-chart');
+      if (created) {
+        state.rChart = created.chart;
+        state.rBotSeries = created.botSeries;
+        state.rShadowSeries = created.shadowSeries;
+      }
     }
+  }
+
+  function renderRCurves() {
+    if (!state.journal || !state.rBotSeries || !state.rShadowSeries) return;
+    const botPts = (state.journal.equityCurve || []).map((p) => ({ time: p.time, value: p.valueR }));
+    const shPts = (state.journal.shadowCurve || []).map((p) => ({ time: p.time, value: p.valueR }));
+    if (botPts.length) state.rBotSeries.setData(botPts);
+    if (shPts.length) state.rShadowSeries.setData(shPts);
+    state.rChart?.timeScale().fitContent();
   }
 
   function applyLang() {
@@ -394,6 +455,11 @@
     if (document.activeElement !== $('inp-webhook') && a.notifyWebhookUrl) {
       $('inp-webhook').value = a.notifyWebhookUrl;
     }
+    if ($('chk-notify-open')) $('chk-notify-open').checked = Boolean(a.notifyOnOpen);
+    if ($('chk-notify-be')) $('chk-notify-be').checked = Boolean(a.notifyOnBreakeven);
+    if ($('chk-notify-close')) $('chk-notify-close').checked = Boolean(a.notifyOnClose);
+    if ($('chk-notify-cb')) $('chk-notify-cb').checked = Boolean(a.notifyOnCircuitBreaker);
+    if ($('chk-notify-daily')) $('chk-notify-daily').checked = Boolean(a.notifyDailySummary);
 
     const cbBanner = $('cb-banner');
     cbBanner.hidden = !a.circuitBreakerTripped;
@@ -581,6 +647,18 @@
     $('cmp-mt5-r').textContent = `${Number(cc.mt5TotalR) >= 0 ? '+' : ''}${cc.mt5TotalR}R`;
     $('cmp-spot-r').textContent = `${Number(cc.spotTotalR) >= 0 ? '+' : ''}${cc.spotTotalR}R`;
     $('cmp-delta-r').textContent = `${Number(cc.deltaR) >= 0 ? '+' : ''}${cc.deltaR}R`;
+
+    const sh = s.shadowBaseline || { totalR: '0.00', edgeOverRandomR: '0.00' };
+    $('sh-bot-r').textContent = `${Number(q.totalR) >= 0 ? '+' : ''}${q.totalR}R`;
+    $('sh-rand-r').textContent = `${Number(sh.totalR) >= 0 ? '+' : ''}${sh.totalR}R`;
+    const edgeNum = Number(sh.edgeOverRandomR || 0);
+    const edgeEl = $('sh-edge-r');
+    edgeEl.textContent = `${edgeNum >= 0 ? '+' : ''}${sh.edgeOverRandomR}R`;
+    edgeEl.className = edgeNum >= 0 ? 'pos' : 'neg';
+    if (state.page === 'stats') {
+      ensureDualRCharts();
+      renderRCurves();
+    }
 
     const ruleNames = { R1_ROUND50: 'R1 ทะลุ $50', R3_MORNING: 'R3 แรงส่งเช้า', MANUAL: 'กดเอง (Manual)' };
     $('by-rule-body').innerHTML = j.byRule
@@ -865,7 +943,17 @@
     $('form-webhook').addEventListener('submit', async (e) => {
       e.preventDefault();
       const wh = $('inp-webhook').value.trim();
-      await patchConfig({ notifyWebhookUrl: wh || null }, 'บันทึกลิงก์ Webhook เรียบร้อยแล้ว');
+      await patchConfig(
+        {
+          notifyWebhookUrl: wh || null,
+          notifyOnOpen: $('chk-notify-open').checked,
+          notifyOnBreakeven: $('chk-notify-be').checked,
+          notifyOnClose: $('chk-notify-close').checked,
+          notifyOnCircuitBreaker: $('chk-notify-cb').checked,
+          notifyDailySummary: $('chk-notify-daily').checked,
+        },
+        'บันทึกการตั้งค่า Webhook และเงื่อนไขแจ้งเตือนเรียบร้อยแล้ว',
+      );
     });
 
     $('btn-test-webhook').addEventListener('click', async () => {
@@ -879,6 +967,79 @@
         await refreshAll();
       } catch (err) {
         showToast(`Webhook ล้มเหลว: ${err.message}`);
+      }
+    });
+
+    $('btn-test-daily').addEventListener('click', async () => {
+      try {
+        await api('/api/trading/settings/send-daily-summary', { method: 'POST' });
+        showToast('ส่งสรุปพอร์ตประจำวันทดสอบเข้า Webhook เรียบร้อยแล้ว!');
+      } catch (err) {
+        showToast(`ส่งสรุปรายวันไม่สำเร็จ: ${err.message}`);
+      }
+    });
+
+    $('btn-run-replay').addEventListener('click', async () => {
+      const btn = $('btn-run-replay');
+      const days = Number($('inp-replay-days').value || 60);
+      btn.disabled = true;
+      btn.textContent = 'กำลังดึงแท่ง H1 และคำนวณ...';
+      try {
+        const rp = await api(`/api/trading/replay?days=${days}`, { method: 'POST' });
+        $('replay-empty').hidden = true;
+        $('replay-results').hidden = false;
+
+        $('rp-vault').textContent = `${fmtThb(rp.startVaultThb)} → ${fmtThb(rp.endVaultThb)}`;
+        $('rp-skimmed').textContent = `ตัดกำไรเข้าเซฟ ${rp.skimEventsCount} ครั้ง (+${fmtThb(rp.totalSkimmedToVaultThb)})`;
+        $('rp-bot').textContent = `${fmtThb(rp.startBotThb)} → ${fmtThb(rp.endBotThb)}`;
+        $('rp-total').textContent = `รวม 2 กระเป๋าจบที่ ${fmtThb(rp.endTotalThb)}`;
+        $('rp-r').textContent = `${Number(rp.botQuant.totalR) >= 0 ? '+' : ''}${rp.botQuant.totalR}R vs ${Number(rp.shadowQuant.totalR) >= 0 ? '+' : ''}${rp.shadowQuant.totalR}R`;
+        $('rp-tstat').textContent = `t=${rp.botQuant.tStat} · เหนือสุ่ม ${Number(rp.edgeOverRandomR) >= 0 ? '+' : ''}${rp.edgeOverRandomR}R`;
+        $('rp-cost').textContent = `${rp.mt5TotalR}R vs ${rp.spotTotalR}R`;
+        $('rp-cost-delta').textContent = `Spot กินขอบต่าง ${rp.costDeltaR}R`;
+        $('rp-dd').textContent = `${rp.maxDrawdownPct}%${rp.circuitBreakerTripped ? ' (CB ลั่น!)' : ''}`;
+        $('rp-trades').textContent = `${rp.totalTrades} ไม้ (${rp.daysAnalyzed} วัน · Win ${rp.winRate}%)`;
+
+        if (!state.replayChart) {
+          const created = createMiniLineChart('replay-chart');
+          if (created) {
+            state.replayChart = created.chart;
+            state.replayBotSeries = created.botSeries;
+            state.replayShadowSeries = created.shadowSeries;
+          }
+        }
+        if (state.replayBotSeries && state.replayShadowSeries) {
+          state.replayBotSeries.setData(rp.rCurve.bot || []);
+          state.replayShadowSeries.setData(rp.rCurve.shadow || []);
+          state.replayChart.timeScale().fitContent();
+        }
+
+        const ruleNames = { R1_ROUND50: 'R1 ทะลุ $50', R3_MORNING: 'R3 แรงส่งเช้า' };
+        $('replay-trades-body').innerHTML = rp.recentTrades.length
+          ? rp.recentTrades
+              .map((t) => {
+                const dt = new Date(t.openedAt).toLocaleString('th-TH', {
+                  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+                });
+                return `<tr>
+                  <td class="mono">${dt}</td>
+                  <td>${ruleNames[t.rule] || t.rule}</td>
+                  <td><span class="pill ${t.side === 'LONG' ? 'pill-good' : 'pill-bad'}">${t.side}</span></td>
+                  <td class="mono">${fmtUsd(t.entryPrice)} → ${fmtUsd(t.exitPrice)}</td>
+                  <td class="mono">${t.closeReason}</td>
+                  <td class="mono ${t.rMultiple >= 0 ? 'pos' : 'neg'}">${t.rMultiple >= 0 ? '+' : ''}${t.rMultiple.toFixed(2)}R</td>
+                  <td class="mono ${t.pnlThb >= 0 ? 'pos' : 'neg'}">${t.pnlThb >= 0 ? '+' : ''}${fmtThb(t.pnlThb)}</td>
+                </tr>`;
+              })
+              .join('')
+          : `<tr><td colspan="7" class="muted" style="text-align:center;">ไม่มีไม้ในช่วง ${days} วันที่ผ่านมา</td></tr>`;
+
+        showToast(`จำลองย้อนหลัง ${rp.daysAnalyzed} วันเสร็จสิ้น (${rp.totalTrades} ไม้)`);
+      } catch (err) {
+        showToast(`จำลองย้อนหลังไม่สำเร็จ: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'รันจำลองย้อนหลังทันที';
       }
     });
 

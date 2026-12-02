@@ -23,6 +23,7 @@ import {
   R1Levels,
   R3Evaluation,
 } from './quant.util';
+import { ReplayResult, runHistoricalReplay } from './replay.util';
 import { PERSONAL_ACCOUNT_ID, TradingService } from './trading.service';
 
 export interface BotDecisionLog {
@@ -235,6 +236,24 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       if (utcHour === 9 && bar08 && !this.r3FiredSlots.has('09')) {
         const atr08 = atrByTime.get(bar08.time) ?? this.latestH1Atr;
         await this.tryTriggerR3Slot('09', bar08, bar00.open, atr08);
+      }
+    }
+
+    // 4. Daily Summary Webhook at 20:05 UTC (03:05 BKK, right after all R1/R3 trades auto-close)
+    if (clock.isWeekdayUtc && utcHour === 20 && now.getUTCMinutes() >= 5) {
+      const summaryKey = `gt:bot:daily-summary:${clock.utcDayKey}`;
+      const alreadySent = await this.redis.getJson<{ sent: boolean }>(summaryKey);
+      if (!alreadySent) {
+        await this.redis.setJson(summaryKey, { sent: true }, 129_600);
+        const res = await this.trading.sendDailySummary(false);
+        if (res.sent) {
+          this.pushLog(
+            'SYSTEM',
+            'INFO',
+            'ส่งสรุปพอร์ตประจำวัน 03:05 น. เข้า Webhook เรียบร้อยแล้ว',
+            'Sent 03:05 BKK daily portfolio summary to Webhook',
+          );
+        }
       }
     }
   }
@@ -623,5 +642,33 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       },
       recentLogs: this.logs,
     };
+  }
+
+  /**
+   * Runs a non-destructive 60-day real Binance H1 Replay using the account's current Dual-Wallet & Rule config.
+   */
+  async runHistoricalReplay(days = 60): Promise<ReplayResult> {
+    const [account, h1Bars, d1Bars] = await Promise.all([
+      this.trading.ensureAccount(),
+      this.market.getHistoricalH1Bars(days),
+      this.market.getRawKlines('1d', 300),
+    ]);
+    if (h1Bars.length < 40) {
+      throw new BadRequestException('ไม่สามารถดึงข้อมูลแท่งเทียน H1 ย้อนหลังจาก Binance ได้ในขณะนี้');
+    }
+
+    return runHistoricalReplay(h1Bars, d1Bars, {
+      vaultThb: Number(account.initialVaultThb.toString()),
+      botThb: Number(account.initialBotThb.toString()),
+      skimMode: account.skimMode,
+      skimTriggerPct: Number(account.skimTriggerPct.toString()),
+      riskPerTradePct: Number(account.riskPerTradePct.toString()),
+      maxDrawdownPct: Number(account.maxDrawdownPct.toString()),
+      costModel: account.costModel,
+      r1Enabled: account.r1Enabled,
+      r3Enabled: account.r3Enabled,
+      r3MacroGuard: account.r3MacroGuard,
+      usdThb: Number(this.market.getUsdThb()),
+    });
   }
 }

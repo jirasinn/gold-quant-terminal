@@ -204,6 +204,68 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Fetches paginated historical H1 candles (e.g. 60 days ≈ 1,460 bars) from Binance REST API.
+   * Cached for 10 minutes to stay polite on public rate limits.
+   */
+  async getHistoricalH1Bars(days = 60): Promise<CandleBar[]> {
+    const safeDays = Math.min(Math.max(days, 14), 90);
+    const totalNeeded = safeDays * 24 + 24; // +24 warmup bars for Wilder ATR(14)
+    const cacheKey = `${PRIMARY_SYMBOL}:hist1h:${safeDays}`;
+    const cached = this.rawKlineCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.bars;
+    }
+
+    const fetchChunk = async (limit: number, endTimeMs?: number): Promise<CandleBar[]> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const qs = new URLSearchParams({
+          symbol: PRIMARY_SYMBOL,
+          interval: '1h',
+          limit: String(Math.min(limit, 1000)),
+        });
+        if (endTimeMs) qs.set('endTime', String(endTimeMs));
+        const res = await fetch(`https://api.binance.com/api/v3/klines?${qs.toString()}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) return [];
+        const raw = (await res.json()) as Array<[number, string, string, string, string, string]>;
+        return raw.map((k) => ({
+          time: Math.floor(k[0] / 1000),
+          open: Number(k[1]),
+          high: Number(k[2]),
+          low: Number(k[3]),
+          close: Number(k[4]),
+          volume: Number(k[5]),
+        }));
+      } catch {
+        return [];
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const recent = await fetchChunk(Math.min(totalNeeded, 1000));
+    let combined = recent;
+    if (totalNeeded > 1000 && recent.length > 0) {
+      const oldestMs = recent[0].time * 1000 - 1;
+      const older = await fetchChunk(totalNeeded - recent.length, oldestMs);
+      combined = [...older, ...recent];
+    }
+
+    // Deduplicate and sort strictly ascending by timestamp
+    const byTime = new Map<number, CandleBar>();
+    for (const b of combined) byTime.set(b.time, b);
+    const sorted = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+
+    if (sorted.length > 0) {
+      this.rawKlineCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60_000, bars: sorted });
+    }
+    return sorted;
+  }
+
   private async refreshUsdThb(): Promise<void> {
     const controller = new AbortController();
     const t = setTimeout(() => controller.abort(), 5000);

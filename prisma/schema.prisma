@@ -85,10 +85,16 @@ model PaperAccount {
   circuitBreakerTripped Boolean       @default(false) @map("circuit_breaker_tripped")
   circuitBreakerReason  String?       @map("circuit_breaker_reason")
   notifyWebhookUrl      String?       @map("notify_webhook_url")
+  notifyOnOpen          Boolean       @default(true) @map("notify_on_open")
+  notifyOnBreakeven     Boolean       @default(true) @map("notify_on_breakeven")
+  notifyOnClose         Boolean       @default(true) @map("notify_on_close")
+  notifyOnCircuitBreaker Boolean      @default(true) @map("notify_on_circuit_breaker")
+  notifyDailySummary    Boolean       @default(true) @map("notify_daily_summary")
   createdAt             DateTime      @default(now()) @map("created_at")
   updatedAt             DateTime      @updatedAt @map("updated_at")
 
   positions             Position[]
+  shadowTrades          ShadowTrade[]
   ledgerEntries         LedgerEntry[]
 
   @@map("paper_accounts")
@@ -152,4 +158,32 @@ model LedgerEntry {
 
   @@index([accountId, createdAt(sort: Desc)])
   @@map("ledger_entries")
+}
+
+model ShadowTrade {
+  id               String         @id @default(cuid())
+  accountId        String         @default("personal") @map("account_id")
+  sourcePositionId String         @unique @map("source_position_id")
+  symbol           String         @default("PAXGUSDT")
+  rule             StrategyRule
+  isSimulated      Boolean        @default(false) @map("is_simulated")
+  side             Side
+  status           PositionStatus @default(OPEN)
+  entryPrice       Decimal        @map("entry_price") @db.Decimal(18, 8)
+  slDistanceUsd    Decimal        @map("sl_distance_usd") @db.Decimal(18, 6)
+  stopLoss         Decimal        @map("stop_loss") @db.Decimal(18, 8)
+  takeProfit       Decimal        @map("take_profit") @db.Decimal(18, 8)
+  breakevenMoved   Boolean        @default(false) @map("breakeven_moved")
+  timeExitAt       DateTime?      @map("time_exit_at")
+  exitPrice        Decimal?       @map("exit_price") @db.Decimal(18, 8)
+  rMultiple        Decimal?       @map("r_multiple") @db.Decimal(10, 4)
+  closeReason      CloseReason?   @map("close_reason")
+  openedAt         DateTime       @default(now()) @map("opened_at")
+  closedAt         DateTime?      @map("closed_at")
+
+  account          PaperAccount   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([status, symbol])
+  @@index([accountId, closedAt(sort: Desc)])
+  @@map("shadow_trades")
 }

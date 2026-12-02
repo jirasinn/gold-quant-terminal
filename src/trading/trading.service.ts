@@ -35,6 +35,7 @@ import {
   computeTradeCostsUsd,
   evaluateProfitSkim,
 } from './quant.util';
+import { buildWebhookBody, WebhookAlertPayload } from './webhook.util';
 
 export const PERSONAL_ACCOUNT_ID = 'personal';
 export const BOT_ACTIVITY_EVENT = 'bot.activity';
@@ -225,6 +226,11 @@ export class TradingService implements OnModuleInit {
         circuitBreakerTripped: account.circuitBreakerTripped,
         circuitBreakerReason: account.circuitBreakerReason,
         notifyWebhookUrl: account.notifyWebhookUrl,
+        notifyOnOpen: account.notifyOnOpen,
+        notifyOnBreakeven: account.notifyOnBreakeven,
+        notifyOnClose: account.notifyOnClose,
+        notifyOnCircuitBreaker: account.notifyOnCircuitBreaker,
+        notifyDailySummary: account.notifyDailySummary,
       },
       openPositions: enrichedOpen,
     };
@@ -316,18 +322,62 @@ export class TradingService implements OnModuleInit {
         },
       });
 
-      return pos;
+      // Paired Shadow Random Baseline (50/50 coin-flip with identical SL/TP & Time Exit)
+      if (params.rule === 'R1_ROUND50' || params.rule === 'R3_MORNING') {
+        const shadowSide: Side = Math.random() < 0.5 ? 'LONG' : 'SHORT';
+        const shadowSl = shadowSide === 'LONG' ? entry.minus(slDist) : entry.plus(slDist);
+        const shadowTp = shadowSide === 'LONG' ? entry.plus(tpDist) : entry.minus(tpDist);
+        await tx.shadowTrade.create({
+          data: {
+            accountId: PERSONAL_ACCOUNT_ID,
+            sourcePositionId: pos.id,
+            symbol: PRIMARY_SYMBOL,
+            rule: params.rule,
+            isSimulated: Boolean(params.isSimulated),
+            side: shadowSide,
+            status: 'OPEN',
+            entryPrice: new Prisma.Decimal(entry.toFixed(8)),
+            slDistanceUsd: new Prisma.Decimal(slDist.toFixed(6)),
+            stopLoss: new Prisma.Decimal(shadowSl.toFixed(8)),
+            takeProfit: new Prisma.Decimal(shadowTp.toFixed(8)),
+            breakevenMoved: false,
+            timeExitAt: params.timeExitAt,
+          },
+        });
+      }
+
+      return {
+        pos,
+        notifyWebhookUrl: account.notifyWebhookUrl,
+        notifyOnOpen: account.notifyOnOpen,
+        riskThb: riskThb.toFixed(2),
+      };
     });
 
     this.events.emit(BOT_ACTIVITY_EVENT, {
       type: 'POSITION_OPENED',
-      positionId: created.id,
-      rule: created.rule,
-      side: created.side,
-      entryPrice: created.entryPrice.toString(),
+      positionId: created.pos.id,
+      rule: created.pos.rule,
+      side: created.pos.side,
+      entryPrice: created.pos.entryPrice.toString(),
     });
 
-    return created;
+    if (!params.isSimulated && created.notifyWebhookUrl && created.notifyOnOpen) {
+      void this.sendWebhook(created.notifyWebhookUrl, {
+        event: 'POSITION_OPENED',
+        title: `เปิดไม้ใหม่ · ${params.rule} ${params.side}`,
+        description: params.setupTag,
+        color: 'blue',
+        fields: [
+          { name: 'ราคาเข้า', value: `$${entry.toFixed(2)}` },
+          { name: 'Stop Loss', value: `$${stopLoss.toFixed(2)}` },
+          { name: 'Take Profit (2R)', value: `$${takeProfit.toFixed(2)}` },
+          { name: 'ความเสี่ยง (1R)', value: `฿${created.riskThb}` },
+        ],
+      });
+    }
+
+    return created.pos;
   }
 
   /**
@@ -544,6 +594,7 @@ export class TradingService implements OnModuleInit {
 
       // Check Circuit Breaker (-maxDrawdownPct)
       let tripped = account.circuitBreakerTripped;
+      let newlyTripped = false;
       let tripReason = account.circuitBreakerReason;
       let botEnabled = account.botEnabled;
       const maxDd = new Decimal(account.maxDrawdownPct.toString());
@@ -551,6 +602,7 @@ export class TradingService implements OnModuleInit {
         const ddPct = newPeak.minus(realizedBotEquityAfterSkim).div(newPeak).mul(100);
         if (ddPct.gte(maxDd) && !tripped) {
           tripped = true;
+          newlyTripped = true;
           botEnabled = false;
           tripReason = `หยุดอัตโนมัติ: พอร์ตบอทขาดทุนสะสม ${ddPct.toFixed(2)}% เกินเพดาน ${maxDd.toFixed(1)}% (เงินตู้เซฟ ฿${newVault.toFixed(2)} ปลอดภัย)`;
         }
@@ -573,10 +625,16 @@ export class TradingService implements OnModuleInit {
         closed,
         exitStr,
         notifyWebhookUrl: account.notifyWebhookUrl,
+        notifyOnClose: account.notifyOnClose,
+        notifyOnCircuitBreaker: account.notifyOnCircuitBreaker,
         pnlThb: netPnlThb.toFixed(2),
         rMultiple: rMultiple.toFixed(2),
         skimmedToVaultThb: skimmedToVault.toFixed(2),
+        vaultAfterThb: newVault.toFixed(2),
+        botAfterThb: realizedBotEquityAfterSkim.toFixed(2),
         circuitBreakerTripped: tripped,
+        newlyTripped,
+        tripReason,
       };
     });
 
@@ -592,15 +650,36 @@ export class TradingService implements OnModuleInit {
       closeReason: reason,
     });
 
-    if (reason !== 'MANUAL' && result.notifyWebhookUrl) {
-      const skimNote =
-        Number(result.skimmedToVaultThb) > 0
-          ? ` | โอนเข้าตู้เซฟ +฿${result.skimmedToVaultThb}`
-          : '';
-      void this.sendWebhook(
-        result.notifyWebhookUrl,
-        `Gold Quant Bot — ปิดไม้ ${result.closed.rule} ${result.closed.side} (${reason}) @ $${Number(result.exitStr).toFixed(2)} | ${Number(result.rMultiple) >= 0 ? '+' : ''}${result.rMultiple}R (฿${result.pnlThb})${skimNote}`,
-      );
+    if (reason !== 'MANUAL' && result.notifyWebhookUrl && result.notifyOnClose) {
+      const rNum = Number(result.rMultiple);
+      const fields = [
+        { name: 'ราคาเข้า → ออก', value: `$${Number(result.closed.entryPrice).toFixed(2)} → $${Number(result.exitStr).toFixed(2)}` },
+        { name: 'ผลลัพธ์', value: `${rNum >= 0 ? '+' : ''}${result.rMultiple}R (${Number(result.pnlThb) >= 0 ? '+' : ''}฿${result.pnlThb})` },
+        { name: 'ตู้เซฟ / พอร์ตบอท', value: `฿${result.vaultAfterThb} / ฿${result.botAfterThb}` },
+      ];
+      if (Number(result.skimmedToVaultThb) > 0) {
+        fields.push({ name: 'ตัดกำไรเข้าตู้เซฟอัตโนมัติ', value: `+฿${result.skimmedToVaultThb}` });
+      }
+      void this.sendWebhook(result.notifyWebhookUrl, {
+        event: 'POSITION_CLOSED',
+        title: `ปิดไม้ ${result.closed.rule} ${result.closed.side} (${reason})`,
+        description: result.closed.setupTag,
+        color: rNum >= 0 ? 'good' : 'bad',
+        fields,
+      });
+    }
+
+    if (result.newlyTripped && result.notifyWebhookUrl && result.notifyOnCircuitBreaker) {
+      void this.sendWebhook(result.notifyWebhookUrl, {
+        event: 'CIRCUIT_BREAKER',
+        title: 'Circuit Breaker ทำงาน — หยุดบอทอัตโนมัติ',
+        description: result.tripReason ?? 'พอร์ตบอทขาดทุนสะสมเกินเพดานที่กำหนด',
+        color: 'bad',
+        fields: [
+          { name: 'ตู้เซฟ (ปลอดภัย 100%)', value: `฿${result.vaultAfterThb}` },
+          { name: 'พอร์ตบอทคงเหลือ', value: `฿${result.botAfterThb}` },
+        ],
+      });
     }
 
     return result.closed;
@@ -634,12 +713,59 @@ export class TradingService implements OnModuleInit {
 
     if (outcome === 'TAKE_PROFIT') {
       if (!pos.takeProfit) throw new BadRequestException('ไม้นี้ไม่มี Take Profit');
-      return this.closePosition(pos.id, 'TAKE_PROFIT', pos.takeProfit.toString());
+      const closed = await this.closePosition(pos.id, 'TAKE_PROFIT', pos.takeProfit.toString());
+      await this.settleShadowForSimulatedMove(pos.id, pos.takeProfit.toString());
+      return closed;
     }
 
     if (!pos.stopLoss) throw new BadRequestException('ไม้นี้ไม่มี Stop Loss');
     const reason: CloseReason = pos.breakevenMoved ? 'BREAKEVEN_SL' : 'STOP_LOSS';
-    return this.closePosition(pos.id, reason, pos.stopLoss.toString());
+    const closed = await this.closePosition(pos.id, reason, pos.stopLoss.toString());
+    await this.settleShadowForSimulatedMove(pos.id, pos.stopLoss.toString());
+    return closed;
+  }
+
+  private async settleShadowForSimulatedMove(sourcePositionId: string, simulatedPrice: string) {
+    const shadow = await this.prisma.shadowTrade.findFirst({
+      where: { sourcePositionId, status: 'OPEN' },
+    });
+    if (!shadow) return;
+    const account = await this.ensureAccount();
+    const trigger = checkStopTrigger(
+      shadow.side,
+      simulatedPrice,
+      shadow.stopLoss.toString(),
+      shadow.takeProfit.toString(),
+    );
+    const exitPrice =
+      trigger === 'STOP_LOSS'
+        ? shadow.stopLoss.toString()
+        : trigger === 'TAKE_PROFIT'
+          ? shadow.takeProfit.toString()
+          : simulatedPrice;
+    const closeReason: CloseReason = trigger ?? 'MANUAL';
+    const slDist = new Decimal(shadow.slDistanceUsd.toString());
+    const diff =
+      shadow.side === 'LONG'
+        ? new Decimal(exitPrice).minus(shadow.entryPrice.toString())
+        : new Decimal(shadow.entryPrice.toString()).minus(exitPrice);
+    const { activeCostUsd } = computeTradeCostsUsd(
+      account.costModel,
+      shadow.entryPrice.toString(),
+      exitPrice,
+      '1',
+    );
+    const rVal = slDist.gt(0) ? diff.minus(activeCostUsd).div(slDist) : new Decimal(0);
+    await this.prisma.shadowTrade.update({
+      where: { id: shadow.id },
+      data: {
+        status: 'CLOSED',
+        exitPrice: new Prisma.Decimal(exitPrice),
+        rMultiple: new Prisma.Decimal(rVal.toFixed(4)),
+        closeReason,
+        closedAt: new Date(),
+      },
+    });
   }
 
   /**
@@ -689,6 +815,22 @@ export class TradingService implements OnModuleInit {
             rule: pos.rule,
             entryPrice: pos.entryPrice.toString(),
           });
+
+          if (!pos.isSimulated) {
+            const acc = await this.ensureAccount();
+            if (acc.notifyWebhookUrl && acc.notifyOnBreakeven) {
+              void this.sendWebhook(acc.notifyWebhookUrl, {
+                event: 'BREAKEVEN_MOVED',
+                title: `ย้าย SL เท่าทุนแล้ว (90% TP) · ${pos.rule}`,
+                description: `ไม้ ${pos.side} วิ่งถึง 90% ของเป้ากำไรแล้ว บอทล็อก Stop Loss ไว้ที่ราคาเข้า`,
+                color: 'gold',
+                fields: [
+                  { name: 'ราคาเข้า / SL ใหม่', value: `$${Number(pos.entryPrice).toFixed(2)}` },
+                  { name: 'Take Profit', value: `$${Number(pos.takeProfit).toFixed(2)}` },
+                ],
+              });
+            }
+          }
         }
 
         // 2. Check Time Exit (zero overnight swap)
@@ -718,6 +860,75 @@ export class TradingService implements OnModuleInit {
           await this.closePosition(pos.id, effectiveReason, tick.price);
         } catch (err) {
           this.logger.debug(`Skipped auto-close for ${pos.id}: ${(err as Error).message}`);
+        }
+      }
+
+      // 4. Evaluate paired Shadow Random Baseline trades on every tick
+      const openShadows = await this.prisma.shadowTrade.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', symbol: tick.symbol },
+      });
+      if (openShadows.length > 0) {
+        const account = await this.ensureAccount();
+        for (const sh of openShadows) {
+          if (
+            sh.rule === 'R1_ROUND50' &&
+            !sh.breakevenMoved &&
+            checkBreakevenTrigger(
+              sh.side,
+              tick.price,
+              sh.entryPrice.toString(),
+              sh.takeProfit.toString(),
+            )
+          ) {
+            await this.prisma.shadowTrade.update({
+              where: { id: sh.id },
+              data: { stopLoss: sh.entryPrice, breakevenMoved: true },
+            });
+            sh.stopLoss = sh.entryPrice;
+            sh.breakevenMoved = true;
+          }
+
+          let closeReason: CloseReason | null = null;
+          let exitStr = sh.side === 'LONG' ? tick.bestBid : tick.bestAsk;
+
+          if (sh.timeExitAt && now >= sh.timeExitAt.getTime()) {
+            closeReason = 'TIME_EXIT';
+          } else {
+            const trig = checkStopTrigger(
+              sh.side,
+              tick.price,
+              sh.stopLoss.toString(),
+              sh.takeProfit.toString(),
+            );
+            if (trig) {
+              closeReason = trig === 'STOP_LOSS' && sh.breakevenMoved ? 'BREAKEVEN_SL' : trig;
+              exitStr = trig === 'TAKE_PROFIT' ? sh.takeProfit.toString() : sh.stopLoss.toString();
+            }
+          }
+
+          if (!closeReason) continue;
+          const slDist = new Decimal(sh.slDistanceUsd.toString());
+          const diff =
+            sh.side === 'LONG'
+              ? new Decimal(exitStr).minus(sh.entryPrice.toString())
+              : new Decimal(sh.entryPrice.toString()).minus(exitStr);
+          const { activeCostUsd } = computeTradeCostsUsd(
+            account.costModel,
+            sh.entryPrice.toString(),
+            exitStr,
+            '1',
+          );
+          const rVal = slDist.gt(0) ? diff.minus(activeCostUsd).div(slDist) : new Decimal(0);
+          await this.prisma.shadowTrade.update({
+            where: { id: sh.id },
+            data: {
+              status: 'CLOSED',
+              exitPrice: new Prisma.Decimal(exitStr),
+              rMultiple: new Prisma.Decimal(rVal.toFixed(4)),
+              closeReason,
+              closedAt: new Date(),
+            },
+          });
         }
       }
     } finally {
@@ -753,6 +964,13 @@ export class TradingService implements OnModuleInit {
     }
     if (dto.costModel !== undefined) data.costModel = dto.costModel;
     if (dto.notifyWebhookUrl !== undefined) data.notifyWebhookUrl = dto.notifyWebhookUrl ?? null;
+    if (dto.notifyOnOpen !== undefined) data.notifyOnOpen = dto.notifyOnOpen;
+    if (dto.notifyOnBreakeven !== undefined) data.notifyOnBreakeven = dto.notifyOnBreakeven;
+    if (dto.notifyOnClose !== undefined) data.notifyOnClose = dto.notifyOnClose;
+    if (dto.notifyOnCircuitBreaker !== undefined) {
+      data.notifyOnCircuitBreaker = dto.notifyOnCircuitBreaker;
+    }
+    if (dto.notifyDailySummary !== undefined) data.notifyDailySummary = dto.notifyDailySummary;
 
     await this.prisma.paperAccount.update({
       where: { id: PERSONAL_ACCOUNT_ID },
@@ -924,8 +1142,12 @@ export class TradingService implements OnModuleInit {
 
   async getJournalAndAnalytics(mode: 'live' | 'all' | 'sim' = 'all') {
     const account = await this.ensureAccount();
-    const [allClosed, ledger] = await Promise.all([
+    const [allClosed, allShadows, ledger] = await Promise.all([
       this.prisma.position.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'CLOSED' },
+        orderBy: { closedAt: 'asc' },
+      }),
+      this.prisma.shadowTrade.findMany({
         where: { accountId: PERSONAL_ACCOUNT_ID, status: 'CLOSED' },
         orderBy: { closedAt: 'asc' },
       }),
@@ -944,6 +1166,12 @@ export class TradingService implements OnModuleInit {
         : mode === 'sim'
           ? allClosed.filter((p) => p.isSimulated)
           : allClosed;
+    const shadows =
+      mode === 'live'
+        ? allShadows.filter((s) => !s.isSimulated)
+        : mode === 'sim'
+          ? allShadows.filter((s) => s.isSimulated)
+          : allShadows;
 
     const initialTotal = new Decimal(account.initialVaultThb.toString()).plus(
       account.initialBotThb.toString(),
@@ -1037,6 +1265,25 @@ export class TradingService implements OnModuleInit {
 
     const totalTrades = closed.length;
     const quant = computeQuantStats(rValues);
+    const shadowRValues = shadows.map((sh) => Number(sh.rMultiple?.toString() ?? '0'));
+    const shadowQuant = computeQuantStats(shadowRValues);
+
+    // Build dual R curve (Bot vs Shadow Random) with monotonic unix timestamps for Lightweight Charts
+    const shadowCurve: Array<{ time: number; valueR: number }> = [
+      { time: Math.floor(account.createdAt.getTime() / 1000), valueR: 0 },
+    ];
+    let runShadowR = 0;
+    for (const sh of shadows) {
+      runShadowR += Number(sh.rMultiple?.toString() ?? '0');
+      const ts = Math.floor((sh.closedAt ?? sh.openedAt).getTime() / 1000);
+      const last = shadowCurve[shadowCurve.length - 1];
+      shadowCurve.push({
+        time: ts <= last.time ? last.time + 1 : ts,
+        valueR: Number(runShadowR.toFixed(2)),
+      });
+    }
+
+    const edgeOverRandomR = (Number(quant.totalR) - Number(shadowQuant.totalR)).toFixed(2);
     const winRate = totalTrades > 0 ? ((wins / totalTrades) * 100).toFixed(1) : '0.0';
     const profitFactor = grossLossThb.gt(0)
       ? grossProfitThb.div(grossLossThb).toFixed(2)
@@ -1068,8 +1315,16 @@ export class TradingService implements OnModuleInit {
           spotTotalR: totalSpotR.toFixed(2),
           deltaR: (totalMt5R - totalSpotR).toFixed(2),
         },
+        shadowBaseline: {
+          trades: shadows.length,
+          totalR: shadowQuant.totalR,
+          avgR: shadowQuant.avgR,
+          tStat: shadowQuant.tStat,
+          edgeOverRandomR,
+        },
       },
       equityCurve,
+      shadowCurve,
       byRule: (['R1_ROUND50', 'R3_MORNING', 'MANUAL'] as StrategyRule[]).map((rule) => {
         const st = ruleMap[rule];
         const q = computeQuantStats(st.rValues);
@@ -1099,14 +1354,23 @@ export class TradingService implements OnModuleInit {
   }
 
   async clearSimulatedTrades() {
-    const res = await this.prisma.position.deleteMany({
-      where: {
-        accountId: PERSONAL_ACCOUNT_ID,
-        status: 'CLOSED',
-        isSimulated: true,
-      },
-    });
-    return { deletedCount: res.count };
+    const [posRes] = await Promise.all([
+      this.prisma.position.deleteMany({
+        where: {
+          accountId: PERSONAL_ACCOUNT_ID,
+          status: 'CLOSED',
+          isSimulated: true,
+        },
+      }),
+      this.prisma.shadowTrade.deleteMany({
+        where: {
+          accountId: PERSONAL_ACCOUNT_ID,
+          status: 'CLOSED',
+          isSimulated: true,
+        },
+      }),
+    ]);
+    return { deletedCount: posRes.count };
   }
 
   async testWebhook(overrideUrl?: string) {
@@ -1123,14 +1387,72 @@ export class TradingService implements OnModuleInit {
       });
     }
 
-    const ok = await this.sendWebhook(
-      targetUrl,
-      'Gold Quant Bot — ทดสอบการแจ้งเตือนสำเร็จ! ระบบพร้อมส่งแจ้งเตือนเมื่อบอทปิดไม้และโอนกำไรเข้าตู้เซฟแล้ว',
-    );
+    const ok = await this.sendWebhook(targetUrl, {
+      event: 'TEST',
+      title: 'ทดสอบการแจ้งเตือน Gold Quant Bot สำเร็จ!',
+      description: 'ระบบพร้อมส่งการ์ดสรุปทุกครั้งที่บอทเปิดไม้, ย้าย SL เท่าทุน, ปิดไม้, โอนเข้าตู้เซฟ และสรุปรายวัน 03:05 น.',
+      color: 'good',
+      fields: [
+        { name: 'ตู้เซฟ (Safe Vault)', value: `฿${Number(account.vaultBalanceThb).toFixed(2)}` },
+        { name: 'พอร์ตบอท (Bot Wallet)', value: `฿${Number(account.botBalanceThb).toFixed(2)}` },
+      ],
+    });
     if (!ok) {
       throw new BadRequestException('ปลายทาง Webhook ไม่ตอบกลับสถานะ HTTP 2xx — ตรวจสอบว่าลิงก์ถูกต้องและเป็น HTTPS');
     }
     return { sent: true, savedUrl: targetUrl };
+  }
+
+  /**
+   * Sends the daily 03:05 BKK (20:05 UTC) portfolio summary via Webhook.
+   */
+  async sendDailySummary(manualTest = false): Promise<{ sent: boolean; skipped?: string }> {
+    const account = await this.ensureAccount();
+    if (!account.notifyWebhookUrl) {
+      if (manualTest) {
+        throw new BadRequestException('กรุณากรอกและบันทึก Webhook URL ก่อนส่งสรุปรายวัน');
+      }
+      return { sent: false, skipped: 'NO_WEBHOOK' };
+    }
+    if (!manualTest && !account.notifyDailySummary) {
+      return { sent: false, skipped: 'DISABLED' };
+    }
+
+    const [state, journal] = await Promise.all([
+      this.getAccountState(),
+      this.getJournalAndAnalytics('live'),
+    ]);
+
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const todayClosed = await this.prisma.position.findMany({
+      where: {
+        accountId: PERSONAL_ACCOUNT_ID,
+        status: 'CLOSED',
+        isSimulated: false,
+        closedAt: { gte: since },
+      },
+    });
+    const todayR = todayClosed.reduce((s, p) => s + Number(p.rMultiple?.toString() ?? '0'), 0);
+    const todayPnlThb = todayClosed.reduce((s, p) => s + Number(p.realizedPnlThb?.toString() ?? '0'), 0);
+
+    const ok = await this.sendWebhook(account.notifyWebhookUrl, {
+      event: 'DAILY_SUMMARY',
+      title: `สรุปพอร์ตประจำวัน (${new Date().toLocaleDateString('th-TH')})`,
+      description: `ปิดตลาดรอบวันเรียบร้อย (ไม่มีไม้ถือข้ามคืน) · เงินรวม ฿${state.account.totalEquityThb}`,
+      color: todayR >= 0 ? 'good' : 'gold',
+      fields: [
+        { name: 'ตู้เซฟ (Safe Vault)', value: `฿${state.account.vaultBalanceThb}` },
+        { name: 'พอร์ตบอท (Bot Wallet)', value: `฿${state.account.botEquityThb}` },
+        { name: 'ผลงาน 24 ชม. ล่าสุด', value: `${todayClosed.length} ไม้ · ${todayR >= 0 ? '+' : ''}${todayR.toFixed(2)}R (${todayPnlThb >= 0 ? '+' : ''}฿${todayPnlThb.toFixed(2)})` },
+        { name: 'สะสมบอทจริง vs สุ่ม', value: `${journal.stats.quant.totalR}R vs ${journal.stats.shadowBaseline.totalR}R (t=${journal.stats.quant.tStat})` },
+        { name: 'Drawdown ปัจจุบัน', value: `${state.account.currentDrawdownPct}% / ${state.account.maxDrawdownPct}%` },
+        { name: 'เป้าตัดกำไรถัดไป', value: `฿${state.account.skimTargetThb} (${state.account.skimProgressPct}%)` },
+      ],
+    });
+    if (!ok && manualTest) {
+      throw new BadRequestException('ส่งสรุปรายวันไม่สำเร็จ — ตรวจสอบ Webhook URL');
+    }
+    return { sent: ok };
   }
 
   async resetAccount(dto: ResetAccountDto) {
@@ -1141,6 +1463,7 @@ export class TradingService implements OnModuleInit {
     }
 
     await this.prisma.$transaction(async (tx) => {
+      await tx.shadowTrade.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID } });
       await tx.position.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID } });
       await tx.ledgerEntry.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID } });
       await tx.paperAccount.update({
@@ -1190,14 +1513,14 @@ export class TradingService implements OnModuleInit {
     return rule === 'R1_ROUND50' ? computeR1TimeExit(now) : computeR3TimeExit(now);
   }
 
-  private async sendWebhook(url: string, text: string): Promise<boolean> {
+  private async sendWebhook(url: string, alert: WebhookAlertPayload): Promise<boolean> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: text, text }),
+        body: JSON.stringify(buildWebhookBody(url, alert)),
         signal: controller.signal,
       });
       return res.ok;

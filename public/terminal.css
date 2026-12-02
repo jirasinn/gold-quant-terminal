@@ -392,6 +392,31 @@ tbody tr:last-child td { border-bottom: none; }
 .guide-box strong { color: var(--fg); }
 .guide-box ol { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
 
+.alert-checks {
+  display: grid; gap: 6px; padding: 10px 12px; border-radius: 6px;
+  background: var(--surface-alt); border: 1px solid var(--line);
+}
+
+.shadow-panel {
+  border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px;
+  background: var(--surface-alt); display: grid; gap: 12px;
+}
+.shadow-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+.mini-chart-canvas {
+  width: 100%; height: 220px; border-radius: 6px; overflow: hidden;
+  border: 1px solid var(--line); background: var(--surface);
+}
+
+.replay-bar {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+  padding: 12px 14px; border-radius: 6px; background: var(--surface-alt); border: 1px solid var(--line);
+}
+.replay-results { display: grid; gap: 14px; }
+.compact-select {
+  padding: 6px 10px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--surface); color: var(--fg); font-family: var(--body); font-size: 13px;
+}
+
 .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
 
 /* BUTTONS */

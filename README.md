@@ -78,6 +78,8 @@ flowchart LR
   - **R1 ($50 Round-Number Breakout):** Anchors at `07:00 UTC` (`14:00 BKK`) with `ATR(14, Wilder)` on `06:00 UTC` H1 bar; `SL = max(1.5 × ATR, $2.5)`, `TP = 2R`, moves SL to breakeven strictly at **90% to TP**, and force-closes at `6h` or `19:55 UTC` (`02:55 BKK`) for zero overnight swap.
   - **R3 (London Morning Momentum):** Evaluates `(H1 Close - 00:00 UTC Open) / ATR(14, Wilder)` at `07:00` and `09:00 UTC` (`14:00` & `16:00 BKK`), guarded by a **D1 Macro Regime Filter** (`Close > 40d ago` and `Close > SMA200`) that automatically pauses `R3` in `BEAR` regimes; closes by `20:00 UTC` (`03:00 BKK`).
   - **Simulation Isolation (`isSimulated`):** Practice/simulated positions are strictly tagged and filtered out of live forward-test `R-multiple` and `t-stat` calculations.
+  - **Shadow Random Baseline & 60-Day H1 Replay:** Every `R1`/`R3` entry automatically spawns a paired 50/50 coin-flip `ShadowTrade` with identical SL/TP and time-exit rules, plotted live side-by-side on a Dual-Line `R` Equity Curve — plus a non-destructive 30/60/90-day Binance H1 historical replay simulator.
+  - **Rich 4-Event Discord Embeds & 03:05 BKK Daily Summary:** Granular webhook alerts for Position Open, 90% Breakeven Move, Trade Close + Profit Skim, Circuit Breaker Trip, and an automated Redis-deduplicated 03:05 BKK daily portfolio summary.
 
 ---
 
@@ -98,6 +100,9 @@ flowchart LR
 | `POST` | `/api/trading/wallet/deposit` | Deposit paper funds (optional 50/50 Vault/Bot split) |
 | `POST` | `/api/trading/wallet/transfer` | Transfer between Safe Vault and Bot Wallet with HWM/Peak adjustment |
 | `POST` | `/api/trading/settings/test-webhook` | Persist (optional) and send a live HTTPS test alert |
+| `POST` | `/api/trading/settings/send-daily-summary` | Send on-demand Daily Portfolio Summary embed |
+| `POST` | `/api/trading/replay?days=60` | Run non-destructive 30/60/90-day Binance H1 historical replay |
+| `GET` | `/api/health` | Production healthcheck (PostgreSQL, Redis mode, Binance WS status) |
 | `WS` | `gold:tick` / `position:closed` / `bot:activity` | Real-time Socket.IO events pushed to the 4-page dashboard |
 
 ---

@@ -86,6 +86,18 @@ export class TradingController {
     return this.trading.testWebhook(dto?.notifyWebhookUrl);
   }
 
+  @Post('settings/send-daily-summary')
+  sendDailySummary() {
+    return this.trading.sendDailySummary(true);
+  }
+
+  @Post('replay')
+  runReplay(@Query('days') days?: string) {
+    const num = Number(days);
+    const safeDays = Number.isFinite(num) && num >= 14 && num <= 90 ? num : 60;
+    return this.bot.runHistoricalReplay(safeDays);
+  }
+
   @Post('account/reset')
   resetAccount(@Body() dto: ResetAccountDto) {
     return this.trading.resetAccount(dto);

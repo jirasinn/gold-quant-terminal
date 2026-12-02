@@ -13,6 +13,8 @@ import {
   computeTradeCostsUsd,
   evaluateProfitSkim,
 } from './quant.util';
+import { runHistoricalReplay } from './replay.util';
+import { buildWebhookBody, isDiscordWebhookUrl } from './webhook.util';
 
 describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', () => {
   it('computes exact Decimal P&L for LONG and SHORT positions', () => {
@@ -190,5 +192,76 @@ describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', 
     expect(stats.sampleCount).toBe(20);
     expect(Number(stats.avgR)).toBeGreaterThan(0.5);
     expect(stats.tStatNum).toBeGreaterThan(2);
+  });
+
+  it('formats Discord Webhook URLs as rich embeds and generic URLs as flat JSON', () => {
+    const discordUrl = 'https://discord.com/api/webhooks/123456/abcdef';
+    const genericUrl = 'https://webhook.site/test-uuid';
+    expect(isDiscordWebhookUrl(discordUrl)).toBe(true);
+    expect(isDiscordWebhookUrl(genericUrl)).toBe(false);
+
+    const discordBody = buildWebhookBody(discordUrl, {
+      event: 'POSITION_CLOSED',
+      title: 'Test Close',
+      description: 'R1 TP',
+      color: 'good',
+      fields: [{ name: 'Result', value: '+2.00R' }],
+    });
+    expect(Array.isArray(discordBody.embeds)).toBe(true);
+
+    const genericBody = buildWebhookBody(genericUrl, {
+      event: 'TEST',
+      title: 'Ping',
+      description: 'OK',
+      color: 'blue',
+    });
+    expect(genericBody.event).toBe('TEST');
+    expect(genericBody.text).toContain('Ping');
+  });
+
+  it('runs deterministic 60-day replay with Dual-Wallet, Profit Skim, Shadow Baseline & Cost comparison', () => {
+    // Synthesize 400 hourly bars (~16 days) starting Monday 2026-10-05 00:00 UTC with clear upward breakout moves
+    const startSec = Math.floor(Date.UTC(2026, 9, 5, 0, 0, 0) / 1000);
+    const h1Bars = Array.from({ length: 400 }, (_, i) => {
+      const hour = i % 24;
+      const base = 3600 + Math.floor(i / 24) * 35 + (hour >= 7 && hour <= 17 ? (hour - 6) * 7 : 0);
+      return {
+        time: startSec + i * 3600,
+        open: base,
+        high: base + 14,
+        low: base - 6,
+        close: base + 5,
+        volume: 500,
+      };
+    });
+
+    const d1Start = startSec - 220 * 86400;
+    const d1Bars = Array.from({ length: 240 }, (_, i) => ({
+      time: d1Start + i * 86400,
+      open: 3000 + i * 3,
+      high: 3020 + i * 3,
+      low: 2990 + i * 3,
+      close: 3010 + i * 3,
+      volume: 10000,
+    }));
+
+    const res = runHistoricalReplay(h1Bars, d1Bars, {
+      vaultThb: 1000,
+      botThb: 1000,
+      skimMode: 'HYBRID_50_50',
+      skimTriggerPct: 5,
+      riskPerTradePct: 1,
+      maxDrawdownPct: 15,
+      costModel: 'MT5_RAW',
+      r1Enabled: true,
+      r3Enabled: true,
+      r3MacroGuard: true,
+      usdThb: 34,
+    });
+
+    expect(res.totalTrades).toBeGreaterThan(0);
+    expect(res.rCurve.bot.length).toBeGreaterThan(1);
+    expect(Number(res.mt5TotalR)).toBeGreaterThan(Number(res.spotTotalR));
+    expect(Number(res.endVaultThb)).toBeGreaterThanOrEqual(1000);
   });
 });
