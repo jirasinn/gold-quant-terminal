@@ -27,10 +27,130 @@ const DISCORD_COLORS: Record<WebhookAlertPayload['color'], number> = {
   blue: 0x3a5a8c,
 };
 
+const LINE_HEX_COLORS: Record<WebhookAlertPayload['color'], string> = {
+  good: '#2D7A57',
+  gold: '#A8760C',
+  bad: '#B4442F',
+  blue: '#3A5A8C',
+};
+
+export const LINE_PUSH_API_URL = 'https://api.line.me/v2/bot/message/push';
+export const DEFAULT_LINE_BRIDGE_URL = 'http://127.0.0.1:8080/api/notify';
+
 export function isDiscordWebhookUrl(url: string): boolean {
   return /^https:\/\/(ptb\.|canary\.)?(discord|discordapp)\.com\/api\/webhooks\//i.test(
     url.trim(),
   );
+}
+
+/**
+ * Truncates string safely on Unicode code-point (rune) boundaries for Thai text.
+ */
+function truncateRunes(input: string, maxChars = 400): string {
+  const chars = Array.from(input);
+  return chars.length <= maxChars ? input : chars.slice(0, maxChars).join('');
+}
+
+/**
+ * Builds the JSON contract accepted by line-webhook-bot-go's POST /api/notify.
+ */
+export function buildLineBridgeBody(
+  toUserId: string | null | undefined,
+  alert: WebhookAlertPayload,
+): Record<string, unknown> {
+  return {
+    ...(toUserId?.trim() ? { toUserId: toUserId.trim() } : {}),
+    event: alert.event,
+    title: alert.title,
+    description: alert.description,
+    color: alert.color,
+    fields: (alert.fields ?? []).map((f) => ({ name: f.name, value: f.value })),
+  };
+}
+
+/**
+ * Builds a rich LINE Messaging API Flex Message Push payload for direct POST /v2/bot/message/push.
+ */
+export function buildLineFlexPushBody(
+  toUserId: string,
+  alert: WebhookAlertPayload,
+): Record<string, unknown> {
+  const accent = LINE_HEX_COLORS[alert.color] ?? '#2D7A57';
+  const contents: Array<Record<string, unknown>> = [
+    {
+      type: 'text',
+      text: `GOLD QUANT BOT · ${alert.event}`,
+      weight: 'bold',
+      size: 'xs',
+      color: accent,
+    },
+    {
+      type: 'text',
+      text: alert.title,
+      weight: 'bold',
+      size: 'lg',
+      color: '#1D1F22',
+      wrap: true,
+    },
+  ];
+
+  if (alert.description) {
+    contents.push({
+      type: 'text',
+      text: alert.description,
+      size: 'sm',
+      color: '#5D6166',
+      wrap: true,
+    });
+  }
+
+  if (alert.fields && alert.fields.length > 0) {
+    contents.push({ type: 'separator', margin: 'md', color: '#DDDCD5' });
+    for (const f of alert.fields) {
+      contents.push({
+        type: 'box',
+        layout: 'horizontal',
+        spacing: 'sm',
+        contents: [
+          { type: 'text', text: f.name, size: 'xs', color: '#5D6166', flex: 2, wrap: true },
+          {
+            type: 'text',
+            text: f.value,
+            size: 'xs',
+            weight: 'bold',
+            color: '#1D1F22',
+            align: 'end',
+            flex: 3,
+            wrap: true,
+          },
+        ],
+      });
+    }
+  }
+
+  const altText = truncateRunes(
+    alert.description ? `${alert.title} — ${alert.description}` : alert.title,
+    400,
+  );
+
+  return {
+    to: toUserId.trim(),
+    messages: [
+      {
+        type: 'flex',
+        altText,
+        contents: {
+          type: 'bubble',
+          body: {
+            type: 'box',
+            layout: 'vertical',
+            spacing: 'sm',
+            contents,
+          },
+        },
+      },
+    ],
+  };
 }
 
 /**

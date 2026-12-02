@@ -613,16 +613,54 @@
           <button class="btn btn-primary btn-sm" type="submit">บันทึกการตั้งค่าความเสี่ยง</button>
         </form>
 
-        <!-- WEBHOOK WITH STEP-BY-STEP GUIDE & 1-CLICK TEST -->
+        <!-- LINE-FIRST NOTIFICATIONS (GO BOT BRIDGE / DIRECT LINE API / GENERIC WEBHOOK) -->
         <form class="card form-card" id="form-webhook">
           <div>
-            <span class="eyebrow">NOTIFICATIONS</span>
-            <h2>แจ้งเตือนอัตโนมัติ (Webhook)</h2>
+            <span class="eyebrow">LINE &amp; WEBHOOK NOTIFICATIONS</span>
+            <h2>แจ้งเตือนเข้า LINE อัตโนมัติ (Flex Card)</h2>
           </div>
-          <label class="field">
-            <span>Webhook URL (HTTPS)</span>
-            <input type="url" id="inp-webhook" placeholder="https://discord.com/api/webhooks/... หรือ https://webhook.site/..." />
-          </label>
+
+          <div class="skim-mode-bar" role="group" aria-label="Notification Channel">
+            <button class="seg-btn active" data-nch="LINE_BRIDGE" type="button">LINE ผ่าน Go Bot</button>
+            <button class="seg-btn" data-nch="LINE_DIRECT" type="button">LINE ยิงตรง</button>
+            <button class="seg-btn" data-nch="WEBHOOK" type="button">Webhook อื่นๆ</button>
+          </div>
+
+          <div id="notify-fields-bridge" class="notify-group">
+            <label class="field">
+              <span>Go LINE Bot URL (line-webhook-bot-go)</span>
+              <input type="url" id="inp-bridge-url" value="http://127.0.0.1:8080/api/notify" placeholder="http://127.0.0.1:8080/api/notify" />
+            </label>
+            <div class="form-row-2">
+              <label class="field">
+                <span>LINE User ID (พิมพ์ myid ในแชทบอท)</span>
+                <input type="text" id="inp-line-uid-bridge" placeholder="Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" />
+              </label>
+              <label class="field">
+                <span>X-Notify-Key (ถ้าตั้งใน .env Go Bot)</span>
+                <input type="password" id="inp-notify-key" placeholder="เว้นว่างได้ถ้าไม่ได้ตั้ง" />
+              </label>
+            </div>
+          </div>
+
+          <div id="notify-fields-direct" class="notify-group" hidden>
+            <label class="field">
+              <span>LINE Channel Access Token (Long-lived)</span>
+              <input type="password" id="inp-line-token" placeholder="วาง Token จาก LINE Developers Console" />
+            </label>
+            <label class="field">
+              <span>LINE User ID (ขึ้นต้นด้วย U...)</span>
+              <input type="text" id="inp-line-uid-direct" placeholder="Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" />
+            </label>
+          </div>
+
+          <div id="notify-fields-webhook" class="notify-group" hidden>
+            <label class="field">
+              <span>Webhook URL (HTTPS — webhook.site / n8n / Discord)</span>
+              <input type="url" id="inp-webhook" placeholder="https://webhook.site/... หรือ https://discord.com/api/webhooks/..." />
+            </label>
+          </div>
+
           <div class="alert-checks">
             <label class="checkbox-row"><input type="checkbox" id="chk-notify-open" checked /><span>แจ้งเตือนเมื่อบอทเปิดไม้ใหม่</span></label>
             <label class="checkbox-row"><input type="checkbox" id="chk-notify-be" checked /><span>แจ้งเตือนเมื่อย้าย SL เท่าทุน (BE 90%)</span></label>
@@ -630,16 +668,19 @@
             <label class="checkbox-row"><input type="checkbox" id="chk-notify-cb" checked /><span>แจ้งเตือนด่วนเมื่อ Circuit Breaker ทำงาน</span></label>
             <label class="checkbox-row"><input type="checkbox" id="chk-notify-daily" checked /><span>ส่งสรุปพอร์ตประจำวันอัตโนมัติ (03:05 น.)</span></label>
           </div>
+
           <div class="btn-row">
             <button class="btn btn-primary btn-sm" type="submit">บันทึกการตั้งค่าแจ้งเตือน</button>
-            <button class="btn btn-good btn-sm" id="btn-test-webhook" type="button">ทดสอบส่งข้อความทันที</button>
+            <button class="btn btn-good btn-sm" id="btn-test-webhook" type="button">ทดสอบส่งเข้า LINE ทันที</button>
             <button class="btn btn-outline btn-sm" id="btn-test-daily" type="button">ทดสอบสรุปรายวัน</button>
           </div>
+
           <div class="guide-box">
-            <strong>วิธีเอาลิงก์มาแปะใน 30 วินาที:</strong>
+            <strong>วิธีต่อกับ <code>line-webhook-bot-go</code> ที่คุณทำไว้ (แนะนำ):</strong>
             <ol>
-              <li><b>Discord (ฟรี · เด้งเข้ามือถือ):</b> กดเฟืองที่ห้องแชท → <code>Integrations</code> → <code>Webhooks</code> → <code>New Webhook</code> → <code>Copy Webhook URL</code></li>
-              <li><b>Webhook.site (ไม่ต้องสมัคร):</b> เปิด <code>webhook.site</code> → กด Copy <code>Your unique URL</code> แล้วเอามาแปะด้านบน กด <b>ทดสอบส่งข้อความทันที</b> ได้เลย</li>
+              <li>ใส่ <code>LINE_CHANNEL_SECRET</code> และ <code>LINE_CHANNEL_ACCESS_TOKEN</code> ใน <code>.env</code> ของ <code>line-webhook-bot-go</code> แล้วรัน <code>go run ./cmd/server</code> (พอร์ต 8080)</li>
+              <li>ทักแชทหา LINE OA ของคุณแล้วพิมพ์ <code>myid</code> → บอทจะตอบ <code>User ID (U...)</code> กลับมาให้ก๊อปปี้มาแปะด้านบน (หรือใส่ <code>LINE_DEFAULT_USER_ID</code> ใน <code>.env</code> ของ Go Bot ก็ได้)</li>
+              <li>กดปุ่ม <b>ทดสอบส่งเข้า LINE ทันที</b> → การ์ด Flex Message จะเด้งเข้ามือถือทันที!</li>
             </ol>
           </div>
         </form>

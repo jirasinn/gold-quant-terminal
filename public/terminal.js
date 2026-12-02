@@ -5,6 +5,7 @@
     page: 'home',
     interval: '15m',
     journalMode: 'live',
+    notifyChannel: 'LINE_BRIDGE',
     account: null,
     openPositions: [],
     botStatus: null,
@@ -452,8 +453,24 @@
     if (document.activeElement !== $('inp-risk-pct')) $('inp-risk-pct').value = a.riskPerTradePct;
     if (document.activeElement !== $('inp-skim-pct')) $('inp-skim-pct').value = a.skimTriggerPct;
     if (document.activeElement !== $('inp-max-dd')) $('inp-max-dd').value = a.maxDrawdownPct;
-    if (document.activeElement !== $('inp-webhook') && a.notifyWebhookUrl) {
+    if (a.notifyChannel && !state.notifyChannelDirty) {
+      setNotifyChannelUI(a.notifyChannel);
+    }
+    if (document.activeElement !== $('inp-bridge-url') && a.notifyChannel === 'LINE_BRIDGE' && a.notifyWebhookUrl) {
+      $('inp-bridge-url').value = a.notifyWebhookUrl;
+    }
+    if (document.activeElement !== $('inp-webhook') && a.notifyChannel === 'WEBHOOK' && a.notifyWebhookUrl) {
       $('inp-webhook').value = a.notifyWebhookUrl;
+    }
+    if (a.lineUserId) {
+      if (document.activeElement !== $('inp-line-uid-bridge')) $('inp-line-uid-bridge').value = a.lineUserId;
+      if (document.activeElement !== $('inp-line-uid-direct')) $('inp-line-uid-direct').value = a.lineUserId;
+    }
+    if (a.hasLineToken && $('inp-line-token')) {
+      $('inp-line-token').placeholder = 'บันทึก Token ไว้แล้ว (เว้นว่างเพื่อใช้ค่าเดิม)';
+    }
+    if (a.hasNotifyApiKey && $('inp-notify-key')) {
+      $('inp-notify-key').placeholder = 'บันทึก Key ไว้แล้ว (เว้นว่างเพื่อใช้ค่าเดิม)';
     }
     if ($('chk-notify-open')) $('chk-notify-open').checked = Boolean(a.notifyOnOpen);
     if ($('chk-notify-be')) $('chk-notify-be').checked = Boolean(a.notifyOnBreakeven);
@@ -750,6 +767,42 @@
     renderJournal();
   }
 
+  function setNotifyChannelUI(ch) {
+    state.notifyChannel = ch;
+    document.querySelectorAll('[data-nch]').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-nch') === ch);
+    });
+    if ($('notify-fields-bridge')) $('notify-fields-bridge').hidden = ch !== 'LINE_BRIDGE';
+    if ($('notify-fields-direct')) $('notify-fields-direct').hidden = ch !== 'LINE_DIRECT';
+    if ($('notify-fields-webhook')) $('notify-fields-webhook').hidden = ch !== 'WEBHOOK';
+    if ($('btn-test-webhook')) {
+      $('btn-test-webhook').textContent =
+        ch === 'WEBHOOK' ? 'ทดสอบส่ง Webhook ทันที' : 'ทดสอบส่งเข้า LINE ทันที';
+    }
+  }
+
+  function collectNotifyPayload() {
+    const ch = state.notifyChannel || 'LINE_BRIDGE';
+    const payload = { notifyChannel: ch };
+    if (ch === 'LINE_BRIDGE') {
+      const url = $('inp-bridge-url').value.trim();
+      const uid = $('inp-line-uid-bridge').value.trim();
+      const key = $('inp-notify-key').value.trim();
+      if (url) payload.notifyWebhookUrl = url;
+      if (uid) payload.lineUserId = uid;
+      if (key) payload.notifyApiKey = key;
+    } else if (ch === 'LINE_DIRECT') {
+      const tok = $('inp-line-token').value.trim();
+      const uid = $('inp-line-uid-direct').value.trim();
+      if (tok) payload.lineChannelToken = tok;
+      if (uid) payload.lineUserId = uid;
+    } else {
+      const url = $('inp-webhook').value.trim();
+      if (url) payload.notifyWebhookUrl = url;
+    }
+    return payload;
+  }
+
   function bindEvents() {
     // 4-Page Navigation
     document.querySelectorAll('.nav-btn').forEach((btn) => {
@@ -940,33 +993,38 @@
       );
     });
 
+    document.querySelectorAll('[data-nch]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.notifyChannelDirty = true;
+        setNotifyChannelUI(btn.getAttribute('data-nch'));
+      });
+    });
+
     $('form-webhook').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const wh = $('inp-webhook').value.trim();
-      await patchConfig(
-        {
-          notifyWebhookUrl: wh || null,
-          notifyOnOpen: $('chk-notify-open').checked,
-          notifyOnBreakeven: $('chk-notify-be').checked,
-          notifyOnClose: $('chk-notify-close').checked,
-          notifyOnCircuitBreaker: $('chk-notify-cb').checked,
-          notifyDailySummary: $('chk-notify-daily').checked,
-        },
-        'บันทึกการตั้งค่า Webhook และเงื่อนไขแจ้งเตือนเรียบร้อยแล้ว',
-      );
+      state.notifyChannelDirty = false;
+      const payload = {
+        ...collectNotifyPayload(),
+        notifyOnOpen: $('chk-notify-open').checked,
+        notifyOnBreakeven: $('chk-notify-be').checked,
+        notifyOnClose: $('chk-notify-close').checked,
+        notifyOnCircuitBreaker: $('chk-notify-cb').checked,
+        notifyDailySummary: $('chk-notify-daily').checked,
+      };
+      await patchConfig(payload, 'บันทึกการตั้งค่าแจ้งเตือน LINE / Webhook เรียบร้อยแล้ว');
     });
 
     $('btn-test-webhook').addEventListener('click', async () => {
-      const wh = $('inp-webhook').value.trim();
+      state.notifyChannelDirty = false;
       try {
         await api('/api/trading/settings/test-webhook', {
           method: 'POST',
-          body: JSON.stringify(wh ? { notifyWebhookUrl: wh } : {}),
+          body: JSON.stringify(collectNotifyPayload()),
         });
-        showToast('ส่งข้อความทดสอบ Webhook สำเร็จ! เช็กที่ Discord หรือ webhook.site ได้เลย');
+        showToast('ส่งการ์ดทดสอบเข้า LINE / Webhook สำเร็จแล้ว!');
         await refreshAll();
       } catch (err) {
-        showToast(`Webhook ล้มเหลว: ${err.message}`);
+        showToast(`ส่งแจ้งเตือนไม่สำเร็จ: ${err.message}`);
       }
     });
 

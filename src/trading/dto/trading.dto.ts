@@ -1,4 +1,4 @@
-import { CostModel, Side, SkimMode, StrategyRule } from '@prisma/client';
+import { CostModel, NotifyChannel, Side, SkimMode, StrategyRule } from '@prisma/client';
 import {
   IsBoolean,
   IsEnum,
@@ -6,12 +6,13 @@ import {
   IsNumber,
   IsOptional,
   IsString,
-  IsUrl,
   Matches,
   Max,
   MaxLength,
   Min,
 } from 'class-validator';
+
+const SAFE_NOTIFY_URL_REGEX = /^https:\/\/.+|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/.*)?$/i;
 
 export class OpenPositionDto {
   @IsEnum(Side)
@@ -90,8 +91,30 @@ export class UpdateBotConfigDto {
   costModel?: CostModel;
 
   @IsOptional()
-  @IsUrl({ protocols: ['https'], require_protocol: true })
+  @IsEnum(NotifyChannel)
+  notifyChannel?: NotifyChannel;
+
+  @IsOptional()
+  @IsString()
+  @Matches(SAFE_NOTIFY_URL_REGEX, {
+    message: 'URL ต้องขึ้นต้นด้วย https:// (หรือ http://127.0.0.1 สำหรับ Go LINE Bot ในเครื่อง)',
+  })
   notifyWebhookUrl?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  lineUserId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  lineChannelToken?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  notifyApiKey?: string | null;
 
   @IsOptional()
   @IsBoolean()
@@ -169,6 +192,28 @@ export class ResetAccountDto {
 
 export class TestWebhookDto {
   @IsOptional()
-  @IsUrl({ protocols: ['https'], require_protocol: true })
+  @IsEnum(NotifyChannel)
+  notifyChannel?: NotifyChannel;
+
+  @IsOptional()
+  @IsString()
+  @Matches(SAFE_NOTIFY_URL_REGEX, {
+    message: 'URL ต้องขึ้นต้นด้วย https:// (หรือ http://127.0.0.1 สำหรับ Go LINE Bot ในเครื่อง)',
+  })
   notifyWebhookUrl?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  lineUserId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  lineChannelToken?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  notifyApiKey?: string;
 }

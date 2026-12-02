@@ -53,9 +53,9 @@ flowchart LR
         RD[("Redis 7<br/>Atomic Close Lock (SET NX EX)<br/>Daily Bot State Persistence")]
     end
 
-    subgraph Client["4-Page Editorial Dashboard + Alerts"]
+    subgraph Client["4-Page Editorial Dashboard + LINE Alerts"]
         UI["Socket.IO + Lightweight Charts<br/>Overview · Bot & Clock · Stats · Settings"]
-        WH["HTTPS Webhook<br/>(Discord / webhook.site)"]
+        WH["LINE Flex Message Push<br/>(via line-webhook-bot-go or Direct API)"]
     end
 
     WS --> Bot & Exec
@@ -89,7 +89,7 @@ flowchart LR
   - **R3 (London Morning Momentum):** Evaluates `(H1 Close - 00:00 UTC Open) / ATR(14, Wilder)` at `07:00` and `09:00 UTC` (`14:00` & `16:00 BKK`), guarded by a **D1 Macro Regime Filter** (`Close > 40d ago` and `Close > SMA200`) that automatically pauses `R3` in `BEAR` regimes; closes by `20:00 UTC` (`03:00 BKK`).
   - **Simulation Isolation (`isSimulated`):** Practice/simulated positions are strictly tagged and filtered out of live forward-test `R-multiple` and `t-stat` calculations.
   - **Shadow Random Baseline & 60-Day H1 Replay:** Every `R1`/`R3` entry automatically spawns a paired 50/50 coin-flip `ShadowTrade` with identical SL/TP and time-exit rules, plotted live side-by-side on a Dual-Line `R` Equity Curve — plus a non-destructive 30/60/90-day Binance H1 historical replay simulator.
-  - **Rich 4-Event Discord Embeds & 03:05 BKK Daily Summary:** Granular webhook alerts for Position Open, 90% Breakeven Move, Trade Close + Profit Skim, Circuit Breaker Trip, and an automated Redis-deduplicated 03:05 BKK daily portfolio summary.
+  - **LINE Messaging API Flex Cards (Microservice Bridge + Direct Push):** Integrates directly with [`line-webhook-bot-go`](https://github.com/jirasinn/line-webhook-bot-go) (`POST /api/notify` with `X-Notify-Key` auth) so LINE Channel Access Tokens stay isolated in the Go notification service, plus optional Direct LINE Push API and Discord/Generic webhooks across all 5 events (Open, 90% BE, Close + Skim, Circuit Breaker, and 03:05 BKK Daily Summary).
 
 ---
 

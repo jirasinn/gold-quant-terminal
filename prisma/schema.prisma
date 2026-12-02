@@ -43,6 +43,12 @@ enum CostModel {
   BINANCE_SPOT
 }
 
+enum NotifyChannel {
+  LINE_BRIDGE
+  LINE_DIRECT
+  WEBHOOK
+}
+
 enum StrategyRule {
   MANUAL
   R1_ROUND50
@@ -84,7 +90,11 @@ model PaperAccount {
   r3MacroGuard          Boolean       @default(true) @map("r3_macro_guard")
   circuitBreakerTripped Boolean       @default(false) @map("circuit_breaker_tripped")
   circuitBreakerReason  String?       @map("circuit_breaker_reason")
+  notifyChannel         NotifyChannel @default(LINE_BRIDGE) @map("notify_channel")
   notifyWebhookUrl      String?       @map("notify_webhook_url")
+  lineUserId            String?       @map("line_user_id")
+  lineChannelToken      String?       @map("line_channel_token")
+  notifyApiKey          String?       @map("notify_api_key")
   notifyOnOpen          Boolean       @default(true) @map("notify_on_open")
   notifyOnBreakeven     Boolean       @default(true) @map("notify_on_breakeven")
   notifyOnClose         Boolean       @default(true) @map("notify_on_close")

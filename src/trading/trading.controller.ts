@@ -83,7 +83,7 @@ export class TradingController {
 
   @Post('settings/test-webhook')
   testWebhook(@Body() dto: TestWebhookDto) {
-    return this.trading.testWebhook(dto?.notifyWebhookUrl);
+    return this.trading.testWebhook(dto);
   }
 
   @Post('settings/send-daily-summary')

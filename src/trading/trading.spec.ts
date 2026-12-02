@@ -14,7 +14,12 @@ import {
   evaluateProfitSkim,
 } from './quant.util';
 import { runHistoricalReplay } from './replay.util';
-import { buildWebhookBody, isDiscordWebhookUrl } from './webhook.util';
+import {
+  buildLineBridgeBody,
+  buildLineFlexPushBody,
+  buildWebhookBody,
+  isDiscordWebhookUrl,
+} from './webhook.util';
 
 describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', () => {
   it('computes exact Decimal P&L for LONG and SHORT positions', () => {
@@ -217,6 +222,28 @@ describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', 
     });
     expect(genericBody.event).toBe('TEST');
     expect(genericBody.text).toContain('Ping');
+
+    const lineBridge = buildLineBridgeBody('U12345', {
+      event: 'POSITION_CLOSED',
+      title: 'ปิดไม้ R1 LONG',
+      description: 'TP 2R',
+      color: 'good',
+      fields: [{ name: 'ผลลัพธ์', value: '+1.99R' }],
+    });
+    expect(lineBridge.toUserId).toBe('U12345');
+    expect(lineBridge.event).toBe('POSITION_CLOSED');
+
+    const lineDirect = buildLineFlexPushBody('U12345', {
+      event: 'DAILY_SUMMARY',
+      title: 'สรุปพอร์ตประจำวัน',
+      description: 'ตู้เซฟ ฿1,057.66',
+      color: 'gold',
+      fields: [{ name: 'ตู้เซฟ', value: '฿1,057.66' }],
+    });
+    expect(lineDirect.to).toBe('U12345');
+    const msgs = lineDirect.messages as Array<{ type: string; altText: string }>;
+    expect(msgs[0].type).toBe('flex');
+    expect(msgs[0].altText).toContain('สรุปพอร์ตประจำวัน');
   });
 
   it('runs deterministic 60-day replay with Dual-Wallet, Profit Skim, Shadow Baseline & Cost comparison', () => {

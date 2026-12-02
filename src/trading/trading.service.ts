@@ -9,6 +9,7 @@ import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import {
   CloseReason,
   MarketSession,
+  PaperAccount,
   Prisma,
   Side,
   StrategyRule,
@@ -23,6 +24,7 @@ import {
   DepositVaultDto,
   OpenPositionDto,
   ResetAccountDto,
+  TestWebhookDto,
   TransferWalletDto,
   UpdateBotConfigDto,
 } from './dto/trading.dto';
@@ -35,7 +37,14 @@ import {
   computeTradeCostsUsd,
   evaluateProfitSkim,
 } from './quant.util';
-import { buildWebhookBody, WebhookAlertPayload } from './webhook.util';
+import {
+  buildLineBridgeBody,
+  buildLineFlexPushBody,
+  buildWebhookBody,
+  DEFAULT_LINE_BRIDGE_URL,
+  LINE_PUSH_API_URL,
+  WebhookAlertPayload,
+} from './webhook.util';
 
 export const PERSONAL_ACCOUNT_ID = 'personal';
 export const BOT_ACTIVITY_EVENT = 'bot.activity';
@@ -225,7 +234,11 @@ export class TradingService implements OnModuleInit {
         r3MacroGuard: account.r3MacroGuard,
         circuitBreakerTripped: account.circuitBreakerTripped,
         circuitBreakerReason: account.circuitBreakerReason,
+        notifyChannel: account.notifyChannel,
         notifyWebhookUrl: account.notifyWebhookUrl,
+        lineUserId: account.lineUserId,
+        hasLineToken: Boolean(account.lineChannelToken || process.env.LINE_CHANNEL_ACCESS_TOKEN),
+        hasNotifyApiKey: Boolean(account.notifyApiKey),
         notifyOnOpen: account.notifyOnOpen,
         notifyOnBreakeven: account.notifyOnBreakeven,
         notifyOnClose: account.notifyOnClose,
@@ -348,8 +361,7 @@ export class TradingService implements OnModuleInit {
 
       return {
         pos,
-        notifyWebhookUrl: account.notifyWebhookUrl,
-        notifyOnOpen: account.notifyOnOpen,
+        account,
         riskThb: riskThb.toFixed(2),
       };
     });
@@ -362,8 +374,8 @@ export class TradingService implements OnModuleInit {
       entryPrice: created.pos.entryPrice.toString(),
     });
 
-    if (!params.isSimulated && created.notifyWebhookUrl && created.notifyOnOpen) {
-      void this.sendWebhook(created.notifyWebhookUrl, {
+    if (!params.isSimulated && created.account.notifyOnOpen) {
+      void this.dispatchAlert(created.account, {
         event: 'POSITION_OPENED',
         title: `เปิดไม้ใหม่ · ${params.rule} ${params.side}`,
         description: params.setupTag,
@@ -624,9 +636,7 @@ export class TradingService implements OnModuleInit {
       return {
         closed,
         exitStr,
-        notifyWebhookUrl: account.notifyWebhookUrl,
-        notifyOnClose: account.notifyOnClose,
-        notifyOnCircuitBreaker: account.notifyOnCircuitBreaker,
+        account,
         pnlThb: netPnlThb.toFixed(2),
         rMultiple: rMultiple.toFixed(2),
         skimmedToVaultThb: skimmedToVault.toFixed(2),
@@ -650,7 +660,7 @@ export class TradingService implements OnModuleInit {
       closeReason: reason,
     });
 
-    if (reason !== 'MANUAL' && result.notifyWebhookUrl && result.notifyOnClose) {
+    if (reason !== 'MANUAL' && result.account.notifyOnClose) {
       const rNum = Number(result.rMultiple);
       const fields = [
         { name: 'ราคาเข้า → ออก', value: `$${Number(result.closed.entryPrice).toFixed(2)} → $${Number(result.exitStr).toFixed(2)}` },
@@ -660,7 +670,7 @@ export class TradingService implements OnModuleInit {
       if (Number(result.skimmedToVaultThb) > 0) {
         fields.push({ name: 'ตัดกำไรเข้าตู้เซฟอัตโนมัติ', value: `+฿${result.skimmedToVaultThb}` });
       }
-      void this.sendWebhook(result.notifyWebhookUrl, {
+      void this.dispatchAlert(result.account, {
         event: 'POSITION_CLOSED',
         title: `ปิดไม้ ${result.closed.rule} ${result.closed.side} (${reason})`,
         description: result.closed.setupTag,
@@ -669,8 +679,8 @@ export class TradingService implements OnModuleInit {
       });
     }
 
-    if (result.newlyTripped && result.notifyWebhookUrl && result.notifyOnCircuitBreaker) {
-      void this.sendWebhook(result.notifyWebhookUrl, {
+    if (result.newlyTripped && result.account.notifyOnCircuitBreaker) {
+      void this.dispatchAlert(result.account, {
         event: 'CIRCUIT_BREAKER',
         title: 'Circuit Breaker ทำงาน — หยุดบอทอัตโนมัติ',
         description: result.tripReason ?? 'พอร์ตบอทขาดทุนสะสมเกินเพดานที่กำหนด',
@@ -818,8 +828,8 @@ export class TradingService implements OnModuleInit {
 
           if (!pos.isSimulated) {
             const acc = await this.ensureAccount();
-            if (acc.notifyWebhookUrl && acc.notifyOnBreakeven) {
-              void this.sendWebhook(acc.notifyWebhookUrl, {
+            if (acc.notifyOnBreakeven) {
+              void this.dispatchAlert(acc, {
                 event: 'BREAKEVEN_MOVED',
                 title: `ย้าย SL เท่าทุนแล้ว (90% TP) · ${pos.rule}`,
                 description: `ไม้ ${pos.side} วิ่งถึง 90% ของเป้ากำไรแล้ว บอทล็อก Stop Loss ไว้ที่ราคาเข้า`,
@@ -963,7 +973,15 @@ export class TradingService implements OnModuleInit {
       data.maxDrawdownPct = new Prisma.Decimal(dto.maxDrawdownPct.toFixed(2));
     }
     if (dto.costModel !== undefined) data.costModel = dto.costModel;
+    if (dto.notifyChannel !== undefined) data.notifyChannel = dto.notifyChannel;
     if (dto.notifyWebhookUrl !== undefined) data.notifyWebhookUrl = dto.notifyWebhookUrl ?? null;
+    if (dto.lineUserId !== undefined) data.lineUserId = dto.lineUserId?.trim() || null;
+    if (dto.lineChannelToken !== undefined && dto.lineChannelToken !== '') {
+      data.lineChannelToken = dto.lineChannelToken?.trim() || null;
+    }
+    if (dto.notifyApiKey !== undefined && dto.notifyApiKey !== '') {
+      data.notifyApiKey = dto.notifyApiKey?.trim() || null;
+    }
     if (dto.notifyOnOpen !== undefined) data.notifyOnOpen = dto.notifyOnOpen;
     if (dto.notifyOnBreakeven !== undefined) data.notifyOnBreakeven = dto.notifyOnBreakeven;
     if (dto.notifyOnClose !== undefined) data.notifyOnClose = dto.notifyOnClose;
@@ -1373,47 +1391,44 @@ export class TradingService implements OnModuleInit {
     return { deletedCount: posRes.count };
   }
 
-  async testWebhook(overrideUrl?: string) {
-    const account = await this.ensureAccount();
-    const targetUrl = overrideUrl?.trim() || account.notifyWebhookUrl;
-    if (!targetUrl) {
-      throw new BadRequestException('กรุณากรอก Webhook URL (เช่น Discord หรือ webhook.site) ก่อนทดสอบ');
-    }
+  async testWebhook(dto?: TestWebhookDto) {
+    let account = await this.ensureAccount();
+    const updateData: Prisma.PaperAccountUpdateInput = {};
+    if (dto?.notifyChannel) updateData.notifyChannel = dto.notifyChannel;
+    if (dto?.notifyWebhookUrl?.trim()) updateData.notifyWebhookUrl = dto.notifyWebhookUrl.trim();
+    if (dto?.lineUserId?.trim()) updateData.lineUserId = dto.lineUserId.trim();
+    if (dto?.lineChannelToken?.trim()) updateData.lineChannelToken = dto.lineChannelToken.trim();
+    if (dto?.notifyApiKey?.trim()) updateData.notifyApiKey = dto.notifyApiKey.trim();
 
-    if (overrideUrl?.trim() && overrideUrl.trim() !== account.notifyWebhookUrl) {
-      await this.prisma.paperAccount.update({
+    if (Object.keys(updateData).length > 0) {
+      account = await this.prisma.paperAccount.update({
         where: { id: PERSONAL_ACCOUNT_ID },
-        data: { notifyWebhookUrl: overrideUrl.trim() },
+        data: updateData,
       });
     }
 
-    const ok = await this.sendWebhook(targetUrl, {
+    const res = await this.dispatchAlert(account, {
       event: 'TEST',
       title: 'ทดสอบการแจ้งเตือน Gold Quant Bot สำเร็จ!',
-      description: 'ระบบพร้อมส่งการ์ดสรุปทุกครั้งที่บอทเปิดไม้, ย้าย SL เท่าทุน, ปิดไม้, โอนเข้าตู้เซฟ และสรุปรายวัน 03:05 น.',
+      description: 'ระบบพร้อมส่งการ์ด Flex / Embed ทุกครั้งที่บอทเปิดไม้, ย้าย SL เท่าทุน, ปิดไม้, โอนเข้าตู้เซฟ และสรุปรายวัน 03:05 น.',
       color: 'good',
       fields: [
         { name: 'ตู้เซฟ (Safe Vault)', value: `฿${Number(account.vaultBalanceThb).toFixed(2)}` },
         { name: 'พอร์ตบอท (Bot Wallet)', value: `฿${Number(account.botBalanceThb).toFixed(2)}` },
+        { name: 'ช่องทางแจ้งเตือน', value: account.notifyChannel },
       ],
     });
-    if (!ok) {
-      throw new BadRequestException('ปลายทาง Webhook ไม่ตอบกลับสถานะ HTTP 2xx — ตรวจสอบว่าลิงก์ถูกต้องและเป็น HTTPS');
+    if (!res.ok) {
+      throw new BadRequestException(res.error || 'ส่งข้อความทดสอบไม่สำเร็จ');
     }
-    return { sent: true, savedUrl: targetUrl };
+    return { sent: true, channel: account.notifyChannel };
   }
 
   /**
-   * Sends the daily 03:05 BKK (20:05 UTC) portfolio summary via Webhook.
+   * Sends the daily 03:05 BKK (20:05 UTC) portfolio summary via LINE or Webhook.
    */
   async sendDailySummary(manualTest = false): Promise<{ sent: boolean; skipped?: string }> {
     const account = await this.ensureAccount();
-    if (!account.notifyWebhookUrl) {
-      if (manualTest) {
-        throw new BadRequestException('กรุณากรอกและบันทึก Webhook URL ก่อนส่งสรุปรายวัน');
-      }
-      return { sent: false, skipped: 'NO_WEBHOOK' };
-    }
     if (!manualTest && !account.notifyDailySummary) {
       return { sent: false, skipped: 'DISABLED' };
     }
@@ -1435,7 +1450,7 @@ export class TradingService implements OnModuleInit {
     const todayR = todayClosed.reduce((s, p) => s + Number(p.rMultiple?.toString() ?? '0'), 0);
     const todayPnlThb = todayClosed.reduce((s, p) => s + Number(p.realizedPnlThb?.toString() ?? '0'), 0);
 
-    const ok = await this.sendWebhook(account.notifyWebhookUrl, {
+    const res = await this.dispatchAlert(account, {
       event: 'DAILY_SUMMARY',
       title: `สรุปพอร์ตประจำวัน (${new Date().toLocaleDateString('th-TH')})`,
       description: `ปิดตลาดรอบวันเรียบร้อย (ไม่มีไม้ถือข้ามคืน) · เงินรวม ฿${state.account.totalEquityThb}`,
@@ -1449,10 +1464,10 @@ export class TradingService implements OnModuleInit {
         { name: 'เป้าตัดกำไรถัดไป', value: `฿${state.account.skimTargetThb} (${state.account.skimProgressPct}%)` },
       ],
     });
-    if (!ok && manualTest) {
-      throw new BadRequestException('ส่งสรุปรายวันไม่สำเร็จ — ตรวจสอบ Webhook URL');
+    if (!res.ok && manualTest) {
+      throw new BadRequestException(res.error || 'ส่งสรุปรายวันไม่สำเร็จ');
     }
-    return { sent: ok };
+    return { sent: res.ok };
   }
 
   async resetAccount(dto: ResetAccountDto) {
@@ -1513,19 +1528,93 @@ export class TradingService implements OnModuleInit {
     return rule === 'R1_ROUND50' ? computeR1TimeExit(now) : computeR3TimeExit(now);
   }
 
-  private async sendWebhook(url: string, alert: WebhookAlertPayload): Promise<boolean> {
+  /**
+   * Unified alert dispatcher supporting:
+   *  1. LINE_BRIDGE: POST to user's line-webhook-bot-go (/api/notify) -> Go pushes LINE Flex Card
+   *  2. LINE_DIRECT: Direct POST to https://api.line.me/v2/bot/message/push with Bearer Token
+   *  3. WEBHOOK:     Discord Rich Embed or generic HTTPS JSON webhook
+   */
+  private async dispatchAlert(
+    account: PaperAccount,
+    alert: WebhookAlertPayload,
+  ): Promise<{ ok: boolean; error?: string }> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), 7000);
     try {
+      if (account.notifyChannel === 'LINE_BRIDGE') {
+        const url = account.notifyWebhookUrl?.trim() || DEFAULT_LINE_BRIDGE_URL;
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (account.notifyApiKey?.trim()) {
+          headers['X-Notify-Key'] = account.notifyApiKey.trim();
+        }
+        const res = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(buildLineBridgeBody(account.lineUserId, alert)),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          return {
+            ok: false,
+            error: `Go LINE Bot (${url}) ตอบกลับ HTTP ${res.status}: ${text.slice(0, 140)}`,
+          };
+        }
+        return { ok: true };
+      }
+
+      if (account.notifyChannel === 'LINE_DIRECT') {
+        const token = account.lineChannelToken?.trim() || process.env.LINE_CHANNEL_ACCESS_TOKEN;
+        const userId = account.lineUserId?.trim() || process.env.LINE_USER_ID;
+        if (!token || !userId) {
+          return {
+            ok: false,
+            error: 'กรุณากรอก LINE Channel Access Token และ LINE User ID (U...) ให้ครบก่อนทดสอบ',
+          };
+        }
+        const res = await fetch(LINE_PUSH_API_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(buildLineFlexPushBody(userId, alert)),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          return {
+            ok: false,
+            error: `LINE Messaging API ตอบกลับ HTTP ${res.status}: ${text.slice(0, 140)}`,
+          };
+        }
+        return { ok: true };
+      }
+
+      // Generic Webhook / Discord
+      const url = account.notifyWebhookUrl?.trim();
+      if (!url) {
+        return { ok: false, error: 'กรุณากรอก Webhook URL ก่อนทดสอบ' };
+      }
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildWebhookBody(url, alert)),
         signal: controller.signal,
       });
-      return res.ok;
-    } catch {
-      return false;
+      if (!res.ok) {
+        return { ok: false, error: `ปลายทาง Webhook ตอบกลับ HTTP ${res.status}` };
+      }
+      return { ok: true };
+    } catch (err) {
+      const msg = (err as Error).message || 'network error';
+      if (account.notifyChannel === 'LINE_BRIDGE') {
+        return {
+          ok: false,
+          error: `เชื่อมต่อ Go LINE Bot ไม่ได้ (${msg}) — ตรวจสอบว่าเปิดเซิร์ฟเวอร์ line-webhook-bot-go แล้ว`,
+        };
+      }
+      return { ok: false, error: `ส่งแจ้งเตือนไม่สำเร็จ (${msg})` };
     } finally {
       clearTimeout(timer);
     }
