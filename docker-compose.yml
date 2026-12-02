@@ -1,0 +1,31 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: gold-quant-postgres
+    environment:
+      POSTGRES_USER: goldquant
+      POSTGRES_PASSWORD: goldquant_dev_password
+      POSTGRES_DB: gold_terminal
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - gold_quant_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U goldquant -d gold_terminal"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: gold-quant-redis
+    ports:
+      - "127.0.0.1:6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  gold_quant_pgdata:
