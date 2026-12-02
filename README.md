@@ -146,6 +146,10 @@ npm run start:prod
 
 Open **http://localhost:3005** in your browser (Thai default with 1-click `EN` and `Dark/Light` toggles).
 
+### 24/7 Production VPS Deployment (4-Container Stack + Free HTTPS LINE Webhook)
+
+See **[`DEPLOY.md`](DEPLOY.md)** for the 1-command production stack (`docker-compose.prod.yml`) running `gold-quant-terminal` + `line-webhook-bot-go` + `PostgreSQL 16` + `Redis 7` + free Cloudflare Tunnel HTTPS for 2-way LINE commands (`พอร์ต`, `หยุดบอท`, `เปิดบอท`).
+
 ---
 
 ## Verification & Quality Gates

@@ -12,7 +12,8 @@ import {
   Min,
 } from 'class-validator';
 
-const SAFE_NOTIFY_URL_REGEX = /^https:\/\/.+|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/.*)?$/i;
+const SAFE_NOTIFY_URL_REGEX =
+  /^https:\/\/.+|^http:\/\/(localhost|127\.0\.0\.1|line-bot)(:\d+)?(\/.*)?$/i;
 
 export class OpenPositionDto {
   @IsEnum(Side)

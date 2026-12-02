@@ -1,0 +1,98 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-goldquant}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.prod}
+      POSTGRES_DB: ${POSTGRES_DB:-gold_terminal}
+    volumes:
+      - pgdata_prod:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-goldquant} -d ${POSTGRES_DB:-gold_terminal}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata_prod:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  db-init:
+    build:
+      context: .
+      target: builder
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-goldquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-gold_terminal}?schema=public
+    command: ["npx", "prisma", "db", "push", "--skip-generate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  gold-terminal:
+    build:
+      context: .
+      target: runner
+    restart: unless-stopped
+    environment:
+      PORT: "3005"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-goldquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-gold_terminal}?schema=public
+      REDIS_URL: redis://redis:6379
+      MARKET_STREAM_ENABLED: "true"
+      LINE_CHANNEL_ACCESS_TOKEN: ${LINE_CHANNEL_ACCESS_TOKEN:-}
+      LINE_USER_ID: ${LINE_DEFAULT_USER_ID:-}
+    ports:
+      # Bound to localhost by default — access privately via Tailscale or SSH tunnel!
+      - "${DASHBOARD_BIND:-127.0.0.1}:3005:3005"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3005/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  line-bot:
+    build:
+      context: https://github.com/jirasinn/line-webhook-bot-go.git#main
+    restart: unless-stopped
+    environment:
+      PORT: "8080"
+      LINE_CHANNEL_SECRET: ${LINE_CHANNEL_SECRET:?Set LINE_CHANNEL_SECRET in .env.prod}
+      LINE_CHANNEL_ACCESS_TOKEN: ${LINE_CHANNEL_ACCESS_TOKEN:?Set LINE_CHANNEL_ACCESS_TOKEN in .env.prod}
+      LINE_DEFAULT_USER_ID: ${LINE_DEFAULT_USER_ID:?Set LINE_DEFAULT_USER_ID in .env.prod}
+      NOTIFY_API_KEY: ${NOTIFY_API_KEY:-}
+      REDIS_ADDR: redis:6379
+      GOLD_API_BASE_URL: http://gold-terminal:3005
+    depends_on:
+      gold-terminal:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Free HTTPS tunnel for LINE Inbound Webhook (/webhook) — zero domain & zero open firewall ports!
+  # Quick zero-config mode: starts an instant https://*.trycloudflare.com URL pointing ONLY to line-bot:8080.
+  # For a permanent URL (free with Cloudflare account), replace command with:
+  #   ["tunnel", "--no-autoupdate", "run", "--token", "${CLOUDFLARE_TUNNEL_TOKEN}"]
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "--url", "http://line-bot:8080"]
+    depends_on:
+      - line-bot
+
+volumes:
+  pgdata_prod:
+  redisdata_prod:
