@@ -22,6 +22,16 @@ Most retail trading bots fail for two engineering and statistical reasons:
 
 ---
 
+## Live Screenshots
+
+### 1. Portfolio Overview — Dual-Wallet Ledger (`Safe Vault` + `Bot Wallet`) & Live XAU/PAXG Chart
+![Gold Quant Terminal Overview](docs/screenshots/overview.png)
+
+### 2. 60-Day Real Binance H1 Replay — Bot vs Shadow Random Baseline (`R` Curve) & MT5 vs Spot Cost Drag
+![Gold Quant Terminal 60-Day Replay](docs/screenshots/replay-60d.png)
+
+---
+
 ## System Architecture
 
 ```mermaid
