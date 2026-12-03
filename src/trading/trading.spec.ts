@@ -1,6 +1,9 @@
+import { ExecutionContext, UnauthorizedException } from '@nestjs/common';
 import Decimal from 'decimal.js';
+import { ApiKeyGuard } from '../common/api-key.guard';
 import { calculateThaiGold965Baht, classifyBangkokSession } from '../config/assets.config';
 import { computeEMA, computeRSI, computeSMA, computeWilderATR } from '../market/indicators';
+import { buildBalancedJournalRows, buildPositionCloseLegs } from './ledger.util';
 import { checkStopTrigger, computePositionPnl } from './pnl.util';
 import {
   checkBreakevenTrigger,
@@ -14,6 +17,7 @@ import {
   evaluateProfitSkim,
 } from './quant.util';
 import { runHistoricalReplay } from './replay.util';
+import { TradingService } from './trading.service';
 import {
   buildLineBridgeBody,
   buildLineFlexPushBody,
@@ -290,5 +294,145 @@ describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', 
     expect(res.rCurve.bot.length).toBeGreaterThan(1);
     expect(Number(res.mt5TotalR)).toBeGreaterThan(Number(res.spotTotalR));
     expect(Number(res.endVaultThb)).toBeGreaterThanOrEqual(1000);
+    expect(res.shadowMonteCarlo.seeds).toBe(100);
+    expect(Number(res.shadowMonteCarlo.botBeatPct)).toBeGreaterThanOrEqual(0);
+    expect(Number(res.shadowMonteCarlo.botBeatPct)).toBeLessThanOrEqual(100);
+  });
+
+  it('enforces True Double-Entry Ledger conservation (SUM === 0.0000) and rejects unbalanced journals', () => {
+    // Unbalanced legs must throw synchronously before DB write
+    expect(() =>
+      buildBalancedJournalRows('acc-1', [
+        { wallet: 'BOT_FREE', type: 'DEPOSIT', amountThb: new Decimal('100.0000'), memo: 'debit' },
+        { wallet: 'EXTERNAL', type: 'DEPOSIT', amountThb: new Decimal('-99.9999'), memo: 'bad credit' },
+      ]),
+    ).toThrow(/Unbalanced double-entry journal/);
+
+    expect(() =>
+      buildBalancedJournalRows('acc-1', [
+        { wallet: 'BOT_FREE', type: 'DEPOSIT', amountThb: new Decimal('0'), memo: 'single leg' },
+      ]),
+    ).toThrow(/at least 2 legs/);
+
+    // Profit, loss, and sub-satang fractional closes must all sum strictly to 0.0000
+    const scenarios = [
+      { margin: '10.0000', gross: '20.12345', cost: '0.18765', net: '19.9358' },
+      { margin: '15.2500', gross: '-15.2500', cost: '0.3125', net: '-15.5625' },
+      { margin: '10.0000', gross: '0.0000', cost: '0.0000', net: '0.0000' },
+    ];
+    for (const sc of scenarios) {
+      const legs = buildPositionCloseLegs({
+        marginThb: new Decimal(sc.margin),
+        grossPnlThb: new Decimal(sc.gross),
+        costThb: new Decimal(sc.cost),
+        netPnlThb: new Decimal(sc.net),
+        botAfterRelease: new Decimal('1000'),
+        botFinalFree: new Decimal('1000').plus(sc.net),
+        releaseMemo: 'release',
+        closeMemo: 'close',
+      });
+      const rows = buildBalancedJournalRows('acc-1', legs, 'pos-1');
+      const total = rows.reduce((s, r) => s.plus(r.amountThb.toString()), new Decimal(0));
+      expect(total.isZero()).toBe(true);
+      // Every leg in the journal shares one journalId
+      expect(new Set(rows.map((r) => r.journalId)).size).toBe(1);
+    }
+  });
+
+  it('ApiKeyGuard rejects missing/wrong keys with 401 when API_KEY is set and allows valid keys', () => {
+    const guard = new ApiKeyGuard();
+    const prevKey = process.env.API_KEY;
+    const makeCtx = (headers: Record<string, string>) =>
+      ({
+        switchToHttp: () => ({
+          getRequest: () => ({ headers }),
+        }),
+      }) as unknown as ExecutionContext;
+
+    try {
+      delete process.env.API_KEY;
+      expect(guard.canActivate(makeCtx({}))).toBe(true);
+
+      process.env.API_KEY = 'super-secret-quant-key';
+      expect(() => guard.canActivate(makeCtx({}))).toThrow(UnauthorizedException);
+      expect(() => guard.canActivate(makeCtx({ 'x-api-key': 'wrong-key' }))).toThrow(
+        UnauthorizedException,
+      );
+      expect(guard.canActivate(makeCtx({ 'x-api-key': 'super-secret-quant-key' }))).toBe(true);
+      expect(
+        guard.canActivate(makeCtx({ authorization: 'Bearer super-secret-quant-key' })),
+      ).toBe(true);
+    } finally {
+      if (prevKey === undefined) delete process.env.API_KEY;
+      else process.env.API_KEY = prevKey;
+    }
+  });
+
+  it('evaluates auto SL/TP strictly on Bid (LONG) / Ask (SHORT) and ignores last-price wicks', async () => {
+    const longPos = {
+      id: 'pos-long-1',
+      accountId: 'personal-gold-account',
+      symbol: 'PAXGUSDT',
+      rule: 'R1_ROUND50',
+      side: 'LONG',
+      status: 'OPEN',
+      isSimulated: false,
+      entryPrice: new Decimal('4500'),
+      stopLoss: new Decimal('4490'),
+      takeProfit: new Decimal('4520'),
+      breakevenMoved: false,
+      timeExitAt: null,
+    };
+
+    const prismaMock = {
+      position: { findMany: jest.fn().mockResolvedValue([longPos]), update: jest.fn() },
+      shadowTrade: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    const svc = new TradingService(
+      prismaMock as never,
+      {} as never,
+      {} as never,
+      { emit: jest.fn() } as never,
+    );
+    const closeSpy = jest.spyOn(svc, 'closePosition').mockResolvedValue({} as never);
+
+    // Last price (4488) crosses SL (4490), but executable bestBid (4491) has NOT -> MUST NOT close!
+    await svc.evaluateOpenPositions({
+      symbol: 'PAXGUSDT',
+      price: '4488.00',
+      bestBid: '4491.00',
+      bestAsk: '4492.00',
+      spreadUsd: '1.00',
+      open24h: '4500.00',
+      high24h: '4530',
+      low24h: '4470',
+      volume24hQuote: '1000000',
+      changePct24h: '0.1',
+      usdThb: '34.0',
+      thaiGold965Baht: '72000',
+      session: 'LONDON',
+      updatedAt: new Date().toISOString(),
+    });
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // Now bestBid (4489.50) crosses SL (4490) even though last price is 4495 -> MUST close at bestBid!
+    await svc.evaluateOpenPositions({
+      symbol: 'PAXGUSDT',
+      price: '4495.00',
+      bestBid: '4489.50',
+      bestAsk: '4490.50',
+      spreadUsd: '1.00',
+      open24h: '4500.00',
+      high24h: '4530',
+      low24h: '4470',
+      volume24hQuote: '1000000',
+      changePct24h: '0.1',
+      usdThb: '34.0',
+      thaiGold965Baht: '72000',
+      session: 'LONDON',
+      updatedAt: new Date().toISOString(),
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledWith('pos-long-1', 'STOP_LOSS', '4489.50');
   });
 });

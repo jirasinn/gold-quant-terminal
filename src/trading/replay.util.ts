@@ -57,6 +57,12 @@ export interface ReplayResult {
   winRate: string;
   botQuant: QuantStatsSummary;
   shadowQuant: QuantStatsSummary;
+  shadowMonteCarlo: {
+    seeds: number;
+    medianTotalR: string;
+    p95TotalR: string;
+    botBeatPct: string;
+  };
   edgeOverRandomR: string;
   mt5TotalR: string;
   spotTotalR: string;
@@ -260,20 +266,35 @@ export function runHistoricalReplay(
     });
   };
 
+  // Track both LONG and SHORT hypothetical outcomes at every entry bar for 100-seed Monte Carlo shadow baseline
+  const mcEntrySnapshots: Array<{
+    rule: StrategyRule;
+    entryBarIdx: number;
+    rawEntry: number;
+    slDist: number;
+    tpDist: number;
+    timeExitSec: number;
+  }> = [];
+
   const openSimPair = (
     rule: StrategyRule,
     side: Side,
-    entryPrice: number,
+    rawEntry: number,
     slDist: number,
     tpDist: number,
     barTimeSec: number,
     timeExitSec: number,
+    barIdx: number,
   ) => {
     if (cbTripped) return;
     const locked = openPos.reduce((acc, p) => acc.plus(p.riskThb), new Decimal(0));
     const equityBase = botFree.plus(locked);
     const riskThb = equityBase.mul(cfg.riskPerTradePct).div(100);
     if (riskThb.lte(0) || riskThb.gt(botFree)) return;
+
+    // Apply realistic half-spread entry slippage
+    const halfSpread = cfg.costModel === 'MT5_RAW' ? 0.125 : rawEntry * 0.001;
+    const entryPrice = side === 'LONG' ? rawEntry + halfSpread : rawEntry - halfSpread;
 
     const riskUsd = riskThb.div(fx);
     const qtyOz = riskUsd.div(slDist);
@@ -294,15 +315,25 @@ export function runHistoricalReplay(
       qtyOz,
     });
 
-    // Paired Shadow Random Trade
+    mcEntrySnapshots.push({
+      rule,
+      entryBarIdx: barIdx,
+      rawEntry,
+      slDist,
+      tpDist,
+      timeExitSec,
+    });
+
+    // Paired single-path Shadow Random Trade for curve plotting
     const shSide: Side = rng() < 0.5 ? 'LONG' : 'SHORT';
+    const shEntry = shSide === 'LONG' ? rawEntry + halfSpread : rawEntry - halfSpread;
     openShadows.push({
       rule,
       side: shSide,
-      entryPrice,
+      entryPrice: shEntry,
       slDist,
-      stopLoss: shSide === 'LONG' ? entryPrice - slDist : entryPrice + slDist,
-      takeProfit: shSide === 'LONG' ? entryPrice + tpDist : entryPrice - tpDist,
+      stopLoss: shSide === 'LONG' ? shEntry - slDist : shEntry + slDist,
+      takeProfit: shSide === 'LONG' ? shEntry + tpDist : shEntry - tpDist,
       breakevenMoved: false,
       timeExitSec,
     });
@@ -429,6 +460,7 @@ export function runHistoricalReplay(
             evalR3.tpDistance,
             bar.time,
             dayStartSec + 20 * 3600,
+            i,
           );
         }
       }
@@ -450,6 +482,7 @@ export function runHistoricalReplay(
           r1Levels.tpDistance,
           bar.time,
           exitSec,
+          i,
         );
       } else if (openR1Count < 2 && bar.low <= r1Sell && !r1Used.has(r1Sell)) {
         r1Used.add(r1Sell);
@@ -464,6 +497,7 @@ export function runHistoricalReplay(
           r1Levels.tpDistance,
           bar.time,
           exitSec,
+          i,
         );
       }
     }
@@ -475,7 +509,67 @@ export function runHistoricalReplay(
     closeSimPos(openPos.length - 1, finalBar.close, 'TIME_EXIT', finalBar.time);
   }
 
+  // Evaluate 100-seed Monte Carlo Random Direction Baseline over the exact same entry bars
+  const simSideR = (snap: (typeof mcEntrySnapshots)[number], side: Side): number => {
+    const halfSpread = cfg.costModel === 'MT5_RAW' ? 0.125 : snap.rawEntry * 0.001;
+    const entry = side === 'LONG' ? snap.rawEntry + halfSpread : snap.rawEntry - halfSpread;
+    let sl = side === 'LONG' ? entry - snap.slDist : entry + snap.slDist;
+    const tp = side === 'LONG' ? entry + snap.tpDist : entry - snap.tpDist;
+    let beMoved = false;
+    let exitPx = finalBar ? finalBar.close : entry;
+
+    for (let k = snap.entryBarIdx + 1; k < h1Bars.length; k++) {
+      const b = h1Bars[k];
+      const slHit = side === 'LONG' ? b.low <= sl : b.high >= sl;
+      const tpHit = side === 'LONG' ? b.high >= tp : b.low <= tp;
+      if (slHit) {
+        exitPx = sl;
+        break;
+      }
+      if (tpHit) {
+        exitPx = tp;
+        break;
+      }
+      if (snap.rule === 'R1_ROUND50' && !beMoved) {
+        const beTh =
+          side === 'LONG' ? entry + 0.9 * (tp - entry) : entry - 0.9 * (entry - tp);
+        if (side === 'LONG' ? b.high >= beTh : b.low <= beTh) {
+          sl = entry;
+          beMoved = true;
+        }
+      }
+      if (b.time + 3600 >= snap.timeExitSec) {
+        exitPx = b.close;
+        break;
+      }
+    }
+    const diff = side === 'LONG' ? exitPx - entry : entry - exitPx;
+    const { activeCostUsd } = computeTradeCostsUsd(cfg.costModel, String(entry), String(exitPx), '1');
+    return snap.slDist > 0 ? (diff - Number(activeCostUsd.toString())) / snap.slDist : 0;
+  };
+
+  const pairedOutcomes = mcEntrySnapshots.map((s) => ({
+    longR: simSideR(s, 'LONG'),
+    shortR: simSideR(s, 'SHORT'),
+  }));
+
+  const mcSeeds = 100;
+  const mcTotals: number[] = [];
+  for (let s = 0; s < mcSeeds; s++) {
+    const r = createSeededRng(100003 + s * 7919);
+    let tot = 0;
+    for (const pair of pairedOutcomes) {
+      tot += r() < 0.5 ? pair.longR : pair.shortR;
+    }
+    mcTotals.push(tot);
+  }
+  mcTotals.sort((a, b) => a - b);
+  const mcMedian = mcTotals.length > 0 ? mcTotals[Math.floor(mcTotals.length / 2)] : 0;
+  const mcP95 = mcTotals.length > 0 ? mcTotals[Math.floor(mcTotals.length * 0.95)] : 0;
+
   const botQuant = computeQuantStats(botRValues);
+  const botTotalNum = Number(botQuant.totalR);
+  const beatCount = mcTotals.filter((v) => botTotalNum > v).length;
   const shadowQuant = computeQuantStats(shadowRValues);
   const totalTrades = botRValues.length;
   const startBar = h1Bars[startIndex] ?? h1Bars[0];
@@ -502,7 +596,13 @@ export function runHistoricalReplay(
     winRate: totalTrades > 0 ? ((wins / totalTrades) * 100).toFixed(1) : '0.0',
     botQuant,
     shadowQuant,
-    edgeOverRandomR: (Number(botQuant.totalR) - Number(shadowQuant.totalR)).toFixed(2),
+    shadowMonteCarlo: {
+      seeds: mcSeeds,
+      medianTotalR: mcMedian.toFixed(2),
+      p95TotalR: mcP95.toFixed(2),
+      botBeatPct: ((beatCount / mcSeeds) * 100).toFixed(0),
+    },
+    edgeOverRandomR: (botTotalNum - mcMedian).toFixed(2),
     mt5TotalR: mt5TotalR.toFixed(2),
     spotTotalR: spotTotalR.toFixed(2),
     costDeltaR: (mt5TotalR - spotTotalR).toFixed(2),

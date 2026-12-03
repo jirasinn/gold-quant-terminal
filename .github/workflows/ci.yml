@@ -10,6 +10,37 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
 
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: goldquant
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: gold_terminal_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U goldquant -d gold_terminal_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql://goldquant:ci_password@127.0.0.1:5432/gold_terminal_ci?schema=public
+      REDIS_URL: redis://127.0.0.1:6379
+      STRICT_REDIS_LOCKS: "true"
+      RUN_INTEGRATION_TESTS: "true"
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,11 +57,14 @@ jobs:
       - name: Generate Prisma Client
         run: npx prisma generate
 
+      - name: Apply SQL migrations (prisma migrate deploy)
+        run: npx prisma migrate deploy
+
       - name: TypeScript typecheck
         run: npm run typecheck
 
-      - name: Run Jest unit tests
-        run: npm test
+      - name: Run Jest unit + PostgreSQL/Redis integration tests
+        run: npm test -- --runInBand
 
       - name: Production NestJS build
         run: npm run build
