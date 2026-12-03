@@ -28,6 +28,7 @@ import {
   TransferWalletDto,
   UpdateBotConfigDto,
 } from './dto/trading.dto';
+import { buildBalancedJournalRows, buildPositionCloseLegs } from './ledger.util';
 import { checkStopTrigger, computePositionPnl } from './pnl.util';
 import {
   checkBreakevenTrigger,
@@ -83,6 +84,31 @@ export class TradingService implements OnModuleInit {
     });
     if (existing) return existing;
 
+    const initialVault = new Decimal('1000');
+    const initialBot = new Decimal('1000');
+    const seedEntries = buildBalancedJournalRows(PERSONAL_ACCOUNT_ID, [
+      {
+        wallet: 'VAULT',
+        type: 'DEPOSIT',
+        amountThb: initialVault,
+        balanceAfter: initialVault,
+        memo: 'ฝากตั้งต้นเข้าตู้เซฟ (Safe Vault ฿1,000)',
+      },
+      {
+        wallet: 'BOT_FREE',
+        type: 'DEPOSIT',
+        amountThb: initialBot,
+        balanceAfter: initialBot,
+        memo: 'จัดสรรทุนให้บอทบริหาร (Bot Wallet ฿1,000 · เสี่ยงไม้ละ 1% = ฿10)',
+      },
+      {
+        wallet: 'EXTERNAL',
+        type: 'DEPOSIT',
+        amountThb: initialVault.plus(initialBot).neg(),
+        memo: 'แหล่งเงินฝากตั้งต้นภายนอก (External Capital)',
+      },
+    ]);
+
     return this.prisma.paperAccount.create({
       data: {
         id: PERSONAL_ACCOUNT_ID,
@@ -103,22 +129,7 @@ export class TradingService implements OnModuleInit {
         r3MacroGuard: true,
         ledgerEntries: {
           createMany: {
-            data: [
-              {
-                wallet: 'VAULT',
-                type: 'DEPOSIT',
-                amountThb: new Prisma.Decimal('1000'),
-                balanceAfter: new Prisma.Decimal('1000'),
-                memo: 'ฝากตั้งต้นเข้าตู้เซฟ (Safe Vault ฿1,000)',
-              },
-              {
-                wallet: 'BOT',
-                type: 'DEPOSIT',
-                amountThb: new Prisma.Decimal('1000'),
-                balanceAfter: new Prisma.Decimal('1000'),
-                memo: 'จัดสรรทุนให้บอทบริหาร (Bot Wallet ฿1,000 · เสี่ยงไม้ละ 1% = ฿10)',
-              },
-            ],
+            data: seedEntries.map(({ accountId: _ignored, ...rest }) => rest),
           },
         },
       },
@@ -266,6 +277,8 @@ export class TradingService implements OnModuleInit {
     const session = classifyBangkokSession(new Date());
 
     const created = await this.prisma.$transaction(async (tx) => {
+      // Row-level lock prevents lost-update races under PostgreSQL READ COMMITTED
+      await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
       const account = await tx.paperAccount.findUniqueOrThrow({
         where: { id: PERSONAL_ACCOUNT_ID },
       });
@@ -323,16 +336,26 @@ export class TradingService implements OnModuleInit {
         },
       });
 
-      await tx.ledgerEntry.create({
-        data: {
-          accountId: PERSONAL_ACCOUNT_ID,
-          positionId: pos.id,
-          wallet: 'BOT',
-          type: 'MARGIN_LOCK',
-          amountThb: new Prisma.Decimal(riskThb.neg().toFixed(4)),
-          balanceAfter: new Prisma.Decimal(newBotFree.toFixed(4)),
-          memo: `เปิดไม้ ${params.rule} ${params.side} @ $${entry.toFixed(2)} (กันความเสี่ยง 1R = ฿${riskThb.toFixed(2)})`,
-        },
+      await tx.ledgerEntry.createMany({
+        data: buildBalancedJournalRows(
+          PERSONAL_ACCOUNT_ID,
+          [
+            {
+              wallet: 'BOT_FREE',
+              type: 'MARGIN_LOCK',
+              amountThb: riskThb.neg(),
+              balanceAfter: newBotFree,
+              memo: `เปิดไม้ ${params.rule} ${params.side} @ $${entry.toFixed(2)} (กันความเสี่ยง 1R = ฿${riskThb.toFixed(2)})`,
+            },
+            {
+              wallet: 'BOT_MARGIN',
+              type: 'MARGIN_LOCK',
+              amountThb: riskThb,
+              memo: `ล็อกหลักประกันความเสี่ยง 1R = ฿${riskThb.toFixed(2)}`,
+            },
+          ],
+          pos.id,
+        ),
       });
 
       // Paired Shadow Random Baseline (50/50 coin-flip with identical SL/TP & Time Exit)
@@ -401,7 +424,7 @@ export class TradingService implements OnModuleInit {
       throw new BadRequestException('กำลังรอราคาทองคำสดจากตลาด — ลองใหม่อีกครั้งใน 2 วินาที');
     }
 
-    const entry = new Decimal(latest.price);
+    const entry = new Decimal(dto.side === 'LONG' ? latest.bestAsk : latest.bestBid);
     const defaultSlDist = new Decimal('15');
     const slPrice = dto.stopLoss
       ? new Decimal(dto.stopLoss)
@@ -434,7 +457,7 @@ export class TradingService implements OnModuleInit {
     return this.openBotPosition({
       rule: 'MANUAL',
       side: dto.side,
-      entryPrice: latest.price,
+      entryPrice: entry.toFixed(8),
       slDistanceUsd: Number(slDist.toFixed(4)),
       tpDistanceUsd: Number(tpDist.toFixed(4)),
       setupTag: dto.setupTag?.trim() || 'Manual Practice',
@@ -444,255 +467,256 @@ export class TradingService implements OnModuleInit {
   }
 
   async closePosition(positionId: string, reason: CloseReason = 'MANUAL', forcedPrice?: string) {
-    const acquired = await this.redis.acquireCloseLock(positionId, 15);
-    if (!acquired) {
+    const lockToken = await this.redis.acquireCloseLock(positionId, 15);
+    if (!lockToken) {
       throw new BadRequestException('ไม้นี้กำลังถูกปิดอยู่');
     }
 
-    const latest = this.market.getLatest();
-    if (!forcedPrice && !latest) {
-      throw new BadRequestException('ยังไม่ได้รับราคาทองคำสดสำหรับปิดไม้');
-    }
-
-    const result = await this.prisma.$transaction(async (tx) => {
-      const pos = await tx.position.findFirst({
-        where: { id: positionId, accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
-      });
-      if (!pos) {
-        throw new NotFoundException('ไม่พบไม้ที่เปิดอยู่');
+    try {
+      const latest = this.market.getLatest();
+      if (!forcedPrice && !latest) {
+        throw new BadRequestException('ยังไม่ได้รับราคาทองคำสดสำหรับปิดไม้');
       }
 
-      // Exact Bid/Ask exit: closing LONG sells at Bid; closing SHORT buys back at Ask
-      const exitStr =
-        forcedPrice ?? (pos.side === 'LONG' ? latest!.bestBid : latest!.bestAsk);
+      const result = await this.prisma.$transaction(async (tx) => {
+        // Row-level lock prevents concurrent open/close/transfer lost updates
+        await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
 
-      const account = await tx.paperAccount.findUniqueOrThrow({
-        where: { id: PERSONAL_ACCOUNT_ID },
-      });
-
-      const fx = new Decimal(pos.fxRateAtEntry.toString());
-      const grossPnlUsd = computePositionPnl(
-        pos.side,
-        pos.entryPrice.toString(),
-        exitStr,
-        pos.quantity.toString(),
-      );
-
-      const { mt5CostUsd, spotCostUsd, activeCostUsd } = computeTradeCostsUsd(
-        account.costModel,
-        pos.entryPrice.toString(),
-        exitStr,
-        pos.quantity.toString(),
-      );
-
-      const netPnlUsd = grossPnlUsd.minus(activeCostUsd);
-      const netPnlThb = netPnlUsd.mul(fx);
-      const costThb = activeCostUsd.mul(fx);
-
-      const initRiskUsd = new Decimal(pos.initialRiskUsd.toString());
-      const rMultiple = initRiskUsd.gt(0) ? netPnlUsd.div(initRiskUsd) : new Decimal(0);
-      const altMt5R = initRiskUsd.gt(0) ? grossPnlUsd.minus(mt5CostUsd).div(initRiskUsd) : new Decimal(0);
-      const altSpotR = initRiskUsd.gt(0) ? grossPnlUsd.minus(spotCostUsd).div(initRiskUsd) : new Decimal(0);
-
-      const marginThb = new Decimal(pos.marginUsedThb.toString());
-      const afterRelease = new Decimal(account.botBalanceThb.toString()).plus(marginThb);
-      let newBotFree = Decimal.max(new Decimal(0), afterRelease.plus(netPnlThb));
-      let newVault = new Decimal(account.vaultBalanceThb.toString());
-      let newHwm = new Decimal(account.botHighWaterMarkThb.toString());
-      let newPeak = new Decimal(account.botPeakEquityThb.toString());
-
-      // Check remaining open positions to compute realized Bot equity
-      const otherOpen = await tx.position.findMany({
-        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', id: { not: pos.id } },
-        select: { marginUsedThb: true },
-      });
-      const otherMargin = otherOpen.reduce(
-        (acc, p) => acc.plus(p.marginUsedThb.toString()),
-        new Decimal(0),
-      );
-
-      const realizedBotEquityBeforeSkim = newBotFree.plus(otherMargin);
-
-      // Record trade close ledger entries first
-      const closed = await tx.position.update({
-        where: { id: pos.id },
-        data: {
-          status: 'CLOSED',
-          exitPrice: new Prisma.Decimal(exitStr),
-          costUsd: new Prisma.Decimal(activeCostUsd.toFixed(6)),
-          costThb: new Prisma.Decimal(costThb.toFixed(4)),
-          realizedPnlUsd: new Prisma.Decimal(netPnlUsd.toFixed(6)),
-          realizedPnlThb: new Prisma.Decimal(netPnlThb.toFixed(4)),
-          rMultiple: new Prisma.Decimal(rMultiple.toFixed(4)),
-          altMt5RMultiple: new Prisma.Decimal(altMt5R.toFixed(4)),
-          altSpotRMultiple: new Prisma.Decimal(altSpotR.toFixed(4)),
-          costModelAtClose: account.costModel,
-          closeReason: reason,
-          closedAt: new Date(),
-        },
-      });
-
-      await tx.ledgerEntry.createMany({
-        data: [
-          {
-            accountId: PERSONAL_ACCOUNT_ID,
-            positionId: pos.id,
-            wallet: 'BOT',
-            type: 'MARGIN_RELEASE',
-            amountThb: new Prisma.Decimal(marginThb.toFixed(4)),
-            balanceAfter: new Prisma.Decimal(afterRelease.toFixed(4)),
-            memo: `คืนเงินกันความเสี่ยง (${reason})`,
-          },
-          {
-            accountId: PERSONAL_ACCOUNT_ID,
-            positionId: pos.id,
-            wallet: 'BOT',
-            type: 'REALIZED_PNL',
-            amountThb: new Prisma.Decimal(netPnlThb.toFixed(4)),
-            balanceAfter: new Prisma.Decimal(newBotFree.toFixed(4)),
-            memo: `ปิดไม้ ${pos.rule} ${pos.side} @ $${Number(exitStr).toFixed(2)} (${rMultiple.gte(0) ? '+' : ''}${rMultiple.toFixed(2)}R หลังหักต้นทุน ฿${costThb.toFixed(2)})`,
-          },
-        ],
-      });
-
-      // Evaluate portfolio-level +5% Profit Skim ONLY after trade closes
-      const skim = evaluateProfitSkim(
-        realizedBotEquityBeforeSkim,
-        newHwm,
-        new Decimal(account.skimTriggerPct.toString()),
-        account.skimMode,
-      );
-
-      let skimmedToVault = new Decimal(0);
-      if (skim.triggered) {
-        newHwm = skim.newHighWaterMarkThb;
-        if (skim.toVaultThb.gt(0) && newBotFree.gte(skim.toVaultThb)) {
-          skimmedToVault = skim.toVaultThb;
-          newBotFree = newBotFree.minus(skimmedToVault);
-          newVault = newVault.plus(skimmedToVault);
-
-          await tx.ledgerEntry.createMany({
-            data: [
-              {
-                accountId: PERSONAL_ACCOUNT_ID,
-                positionId: pos.id,
-                wallet: 'BOT',
-                type: 'PROFIT_SKIM',
-                amountThb: new Prisma.Decimal(skimmedToVault.neg().toFixed(4)),
-                balanceAfter: new Prisma.Decimal(newBotFree.toFixed(4)),
-                memo: `ตัดกำไรครบ +${account.skimTriggerPct.toString()}% (${account.skimMode}) โอนเข้าตู้เซฟ ฿${skimmedToVault.toFixed(2)}`,
-              },
-              {
-                accountId: PERSONAL_ACCOUNT_ID,
-                positionId: pos.id,
-                wallet: 'VAULT',
-                type: 'PROFIT_SKIM',
-                amountThb: new Prisma.Decimal(skimmedToVault.toFixed(4)),
-                balanceAfter: new Prisma.Decimal(newVault.toFixed(4)),
-                memo: `รับกำไรจากบอท (${account.skimMode}) เข้าตู้เซฟปลอดภัย`,
-              },
-            ],
-          });
+        const pos = await tx.position.findFirst({
+          where: { id: positionId, accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
+        });
+        if (!pos) {
+          throw new NotFoundException('ไม่พบไม้ที่เปิดอยู่');
         }
-      }
 
-      // Update Peak Equity cleanly (adjust for skimmed profit so skimming never looks like drawdown!)
-      const realizedBotEquityAfterSkim = newBotFree.plus(otherMargin);
-      if (skimmedToVault.gt(0)) {
-        newPeak = Decimal.max(realizedBotEquityAfterSkim, newPeak.minus(skimmedToVault));
-      } else if (realizedBotEquityAfterSkim.gt(newPeak)) {
-        newPeak = realizedBotEquityAfterSkim;
-      }
+        // Exact Bid/Ask exit: closing LONG sells at Bid; closing SHORT buys back at Ask
+        const exitStr =
+          forcedPrice ?? (pos.side === 'LONG' ? latest!.bestBid : latest!.bestAsk);
 
-      // Check Circuit Breaker (-maxDrawdownPct)
-      let tripped = account.circuitBreakerTripped;
-      let newlyTripped = false;
-      let tripReason = account.circuitBreakerReason;
-      let botEnabled = account.botEnabled;
-      const maxDd = new Decimal(account.maxDrawdownPct.toString());
-      if (newPeak.gt(0)) {
-        const ddPct = newPeak.minus(realizedBotEquityAfterSkim).div(newPeak).mul(100);
-        if (ddPct.gte(maxDd) && !tripped) {
-          tripped = true;
-          newlyTripped = true;
-          botEnabled = false;
-          tripReason = `หยุดอัตโนมัติ: พอร์ตบอทขาดทุนสะสม ${ddPct.toFixed(2)}% เกินเพดาน ${maxDd.toFixed(1)}% (เงินตู้เซฟ ฿${newVault.toFixed(2)} ปลอดภัย)`;
+        const account = await tx.paperAccount.findUniqueOrThrow({
+          where: { id: PERSONAL_ACCOUNT_ID },
+        });
+
+        const fx = new Decimal(pos.fxRateAtEntry.toString());
+        const grossPnlUsd = computePositionPnl(
+          pos.side,
+          pos.entryPrice.toString(),
+          exitStr,
+          pos.quantity.toString(),
+        );
+
+        const { mt5CostUsd, spotCostUsd, activeCostUsd } = computeTradeCostsUsd(
+          account.costModel,
+          pos.entryPrice.toString(),
+          exitStr,
+          pos.quantity.toString(),
+        );
+
+        const netPnlUsd = grossPnlUsd.minus(activeCostUsd);
+        const costThb = activeCostUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+        const netPnlThb = netPnlUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+        const grossPnlThb = netPnlThb.plus(costThb);
+
+        const initRiskUsd = new Decimal(pos.initialRiskUsd.toString());
+        const rMultiple = initRiskUsd.gt(0) ? netPnlUsd.div(initRiskUsd) : new Decimal(0);
+        const altMt5R = initRiskUsd.gt(0) ? grossPnlUsd.minus(mt5CostUsd).div(initRiskUsd) : new Decimal(0);
+        const altSpotR = initRiskUsd.gt(0) ? grossPnlUsd.minus(spotCostUsd).div(initRiskUsd) : new Decimal(0);
+
+        const marginThb = new Decimal(pos.marginUsedThb.toString()).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+        const afterRelease = new Decimal(account.botBalanceThb.toString()).plus(marginThb);
+        // True accounting: never silently clamp negative balances; ledger SUM(BOT_FREE) === botBalanceThb
+        let newBotFree = afterRelease.plus(netPnlThb);
+        let newVault = new Decimal(account.vaultBalanceThb.toString());
+        let newHwm = new Decimal(account.botHighWaterMarkThb.toString());
+        let newPeak = new Decimal(account.botPeakEquityThb.toString());
+
+        // Check remaining open positions to compute realized Bot equity
+        const otherOpen = await tx.position.findMany({
+          where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', id: { not: pos.id } },
+          select: { marginUsedThb: true },
+        });
+        const otherMargin = otherOpen.reduce(
+          (acc, p) => acc.plus(p.marginUsedThb.toString()),
+          new Decimal(0),
+        );
+
+        const realizedBotEquityBeforeSkim = newBotFree.plus(otherMargin);
+
+        const closed = await tx.position.update({
+          where: { id: pos.id },
+          data: {
+            status: 'CLOSED',
+            exitPrice: new Prisma.Decimal(exitStr),
+            costUsd: new Prisma.Decimal(activeCostUsd.toFixed(6)),
+            costThb: new Prisma.Decimal(costThb.toFixed(4)),
+            realizedPnlUsd: new Prisma.Decimal(netPnlUsd.toFixed(6)),
+            realizedPnlThb: new Prisma.Decimal(netPnlThb.toFixed(4)),
+            rMultiple: new Prisma.Decimal(rMultiple.toFixed(4)),
+            altMt5RMultiple: new Prisma.Decimal(altMt5R.toFixed(4)),
+            altSpotRMultiple: new Prisma.Decimal(altSpotR.toFixed(4)),
+            costModelAtClose: account.costModel,
+            closeReason: reason,
+            closedAt: new Date(),
+          },
+        });
+
+        // True Double-Entry journal (SUM === 0.0000 across BOT_MARGIN, BOT_FREE, MARKET_PNL, FEES)
+        const closeLegs = buildPositionCloseLegs({
+          marginThb,
+          grossPnlThb,
+          costThb,
+          netPnlThb,
+          botAfterRelease: afterRelease,
+          botFinalFree: newBotFree,
+          releaseMemo: `คืนเงินกันความเสี่ยง (${reason})`,
+          closeMemo: `ปิดไม้ ${pos.rule} ${pos.side} @ $${Number(exitStr).toFixed(2)} (${rMultiple.gte(0) ? '+' : ''}${rMultiple.toFixed(2)}R หลังหักต้นทุน ฿${costThb.toFixed(2)})`,
+        });
+        await tx.ledgerEntry.createMany({
+          data: buildBalancedJournalRows(PERSONAL_ACCOUNT_ID, closeLegs, pos.id),
+        });
+
+        // Evaluate portfolio-level +5% Profit Skim ONLY after trade closes
+        const skim = evaluateProfitSkim(
+          realizedBotEquityBeforeSkim,
+          newHwm,
+          new Decimal(account.skimTriggerPct.toString()),
+          account.skimMode,
+        );
+
+        let skimmedToVault = new Decimal(0);
+        if (skim.triggered) {
+          newHwm = skim.newHighWaterMarkThb;
+          const skimAmt = skim.toVaultThb.toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+          if (skimAmt.gt(0) && newBotFree.gte(skimAmt)) {
+            skimmedToVault = skimAmt;
+            newBotFree = newBotFree.minus(skimmedToVault);
+            newVault = newVault.plus(skimmedToVault);
+
+            await tx.ledgerEntry.createMany({
+              data: buildBalancedJournalRows(
+                PERSONAL_ACCOUNT_ID,
+                [
+                  {
+                    wallet: 'BOT_FREE',
+                    type: 'PROFIT_SKIM',
+                    amountThb: skimmedToVault.neg(),
+                    balanceAfter: newBotFree,
+                    memo: `ตัดกำไรครบ +${account.skimTriggerPct.toString()}% (${account.skimMode}) โอนเข้าตู้เซฟ ฿${skimmedToVault.toFixed(2)}`,
+                  },
+                  {
+                    wallet: 'VAULT',
+                    type: 'PROFIT_SKIM',
+                    amountThb: skimmedToVault,
+                    balanceAfter: newVault,
+                    memo: `รับกำไรจากบอท (${account.skimMode}) เข้าตู้เซฟปลอดภัย`,
+                  },
+                ],
+                pos.id,
+              ),
+            });
+          }
         }
-      }
 
-      await tx.paperAccount.update({
-        where: { id: PERSONAL_ACCOUNT_ID },
-        data: {
-          vaultBalanceThb: new Prisma.Decimal(newVault.toFixed(4)),
-          botBalanceThb: new Prisma.Decimal(newBotFree.toFixed(4)),
-          botHighWaterMarkThb: new Prisma.Decimal(newHwm.toFixed(4)),
-          botPeakEquityThb: new Prisma.Decimal(newPeak.toFixed(4)),
+        // Update Peak Equity cleanly (adjust for skimmed profit so skimming never looks like drawdown!)
+        const realizedBotEquityAfterSkim = newBotFree.plus(otherMargin);
+        if (skimmedToVault.gt(0)) {
+          newPeak = Decimal.max(realizedBotEquityAfterSkim, newPeak.minus(skimmedToVault));
+        } else if (realizedBotEquityAfterSkim.gt(newPeak)) {
+          newPeak = realizedBotEquityAfterSkim;
+        }
+
+        // Check Circuit Breaker (-maxDrawdownPct)
+        let tripped = account.circuitBreakerTripped;
+        let newlyTripped = false;
+        let tripReason = account.circuitBreakerReason;
+        let botEnabled = account.botEnabled;
+        const maxDd = new Decimal(account.maxDrawdownPct.toString());
+        if (newPeak.gt(0)) {
+          const ddPct = newPeak.minus(realizedBotEquityAfterSkim).div(newPeak).mul(100);
+          if (ddPct.gte(maxDd) && !tripped) {
+            tripped = true;
+            newlyTripped = true;
+            botEnabled = false;
+            tripReason = `หยุดอัตโนมัติ: พอร์ตบอทขาดทุนสะสม ${ddPct.toFixed(2)}% เกินเพดาน ${maxDd.toFixed(1)}% (เงินตู้เซฟ ฿${newVault.toFixed(2)} ปลอดภัย)`;
+          }
+        }
+
+        await tx.paperAccount.update({
+          where: { id: PERSONAL_ACCOUNT_ID },
+          data: {
+            vaultBalanceThb: new Prisma.Decimal(newVault.toFixed(4)),
+            botBalanceThb: new Prisma.Decimal(newBotFree.toFixed(4)),
+            botHighWaterMarkThb: new Prisma.Decimal(newHwm.toFixed(4)),
+            botPeakEquityThb: new Prisma.Decimal(newPeak.toFixed(4)),
+            circuitBreakerTripped: tripped,
+            circuitBreakerReason: tripReason,
+            botEnabled,
+          },
+        });
+
+        return {
+          closed,
+          exitStr,
+          account,
+          pnlThb: netPnlThb.toFixed(2),
+          rMultiple: rMultiple.toFixed(2),
+          skimmedToVaultThb: skimmedToVault.toFixed(2),
+          vaultAfterThb: newVault.toFixed(2),
+          botAfterThb: realizedBotEquityAfterSkim.toFixed(2),
           circuitBreakerTripped: tripped,
-          circuitBreakerReason: tripReason,
-          botEnabled,
-        },
+          newlyTripped,
+          tripReason,
+        };
       });
 
-      return {
-        closed,
-        exitStr,
-        account,
-        pnlThb: netPnlThb.toFixed(2),
-        rMultiple: rMultiple.toFixed(2),
-        skimmedToVaultThb: skimmedToVault.toFixed(2),
-        vaultAfterThb: newVault.toFixed(2),
-        botAfterThb: realizedBotEquityAfterSkim.toFixed(2),
-        circuitBreakerTripped: tripped,
-        newlyTripped,
-        tripReason,
-      };
-    });
+      this.events.emit(POSITION_CLOSED_EVENT, {
+        positionId: result.closed.id,
+        rule: result.closed.rule,
+        side: result.closed.side,
+        entryPrice: result.closed.entryPrice.toString(),
+        exitPrice: result.exitStr,
+        realizedPnlThb: result.pnlThb,
+        rMultiple: result.rMultiple,
+        skimmedToVaultThb: result.skimmedToVaultThb,
+        closeReason: reason,
+      });
 
-    this.events.emit(POSITION_CLOSED_EVENT, {
-      positionId: result.closed.id,
-      rule: result.closed.rule,
-      side: result.closed.side,
-      entryPrice: result.closed.entryPrice.toString(),
-      exitPrice: result.exitStr,
-      realizedPnlThb: result.pnlThb,
-      rMultiple: result.rMultiple,
-      skimmedToVaultThb: result.skimmedToVaultThb,
-      closeReason: reason,
-    });
-
-    if (reason !== 'MANUAL' && result.account.notifyOnClose) {
-      const rNum = Number(result.rMultiple);
-      const fields = [
-        { name: 'ราคาเข้า → ออก', value: `$${Number(result.closed.entryPrice).toFixed(2)} → $${Number(result.exitStr).toFixed(2)}` },
-        { name: 'ผลลัพธ์', value: `${rNum >= 0 ? '+' : ''}${result.rMultiple}R (${Number(result.pnlThb) >= 0 ? '+' : ''}฿${result.pnlThb})` },
-        { name: 'ตู้เซฟ / พอร์ตบอท', value: `฿${result.vaultAfterThb} / ฿${result.botAfterThb}` },
-      ];
-      if (Number(result.skimmedToVaultThb) > 0) {
-        fields.push({ name: 'ตัดกำไรเข้าตู้เซฟอัตโนมัติ', value: `+฿${result.skimmedToVaultThb}` });
+      if (reason !== 'MANUAL' && result.account.notifyOnClose) {
+        const rNum = Number(result.rMultiple);
+        const fields = [
+          { name: 'ราคาเข้า → ออก', value: `$${Number(result.closed.entryPrice).toFixed(2)} → $${Number(result.exitStr).toFixed(2)}` },
+          { name: 'ผลลัพธ์', value: `${rNum >= 0 ? '+' : ''}${result.rMultiple}R (${Number(result.pnlThb) >= 0 ? '+' : ''}฿${result.pnlThb})` },
+          { name: 'ตู้เซฟ / พอร์ตบอท', value: `฿${result.vaultAfterThb} / ฿${result.botAfterThb}` },
+        ];
+        if (Number(result.skimmedToVaultThb) > 0) {
+          fields.push({ name: 'ตัดกำไรเข้าตู้เซฟอัตโนมัติ', value: `+฿${result.skimmedToVaultThb}` });
+        }
+        void this.dispatchAlert(result.account, {
+          event: 'POSITION_CLOSED',
+          title: `ปิดไม้ ${result.closed.rule} ${result.closed.side} (${reason})`,
+          description: result.closed.setupTag,
+          color: rNum >= 0 ? 'good' : 'bad',
+          fields,
+        });
       }
-      void this.dispatchAlert(result.account, {
-        event: 'POSITION_CLOSED',
-        title: `ปิดไม้ ${result.closed.rule} ${result.closed.side} (${reason})`,
-        description: result.closed.setupTag,
-        color: rNum >= 0 ? 'good' : 'bad',
-        fields,
-      });
-    }
 
-    if (result.newlyTripped && result.account.notifyOnCircuitBreaker) {
-      void this.dispatchAlert(result.account, {
-        event: 'CIRCUIT_BREAKER',
-        title: 'Circuit Breaker ทำงาน — หยุดบอทอัตโนมัติ',
-        description: result.tripReason ?? 'พอร์ตบอทขาดทุนสะสมเกินเพดานที่กำหนด',
-        color: 'bad',
-        fields: [
-          { name: 'ตู้เซฟ (ปลอดภัย 100%)', value: `฿${result.vaultAfterThb}` },
-          { name: 'พอร์ตบอทคงเหลือ', value: `฿${result.botAfterThb}` },
-        ],
-      });
-    }
+      if (result.newlyTripped && result.account.notifyOnCircuitBreaker) {
+        void this.dispatchAlert(result.account, {
+          event: 'CIRCUIT_BREAKER',
+          title: 'Circuit Breaker ทำงาน — หยุดบอทอัตโนมัติ',
+          description: result.tripReason ?? 'พอร์ตบอทขาดทุนสะสมเกินเพดานที่กำหนด',
+          color: 'bad',
+          fields: [
+            { name: 'ตู้เซฟ (ปลอดภัย 100%)', value: `฿${result.vaultAfterThb}` },
+            { name: 'พอร์ตบอทคงเหลือ', value: `฿${result.botAfterThb}` },
+          ],
+        });
+      }
 
-    return result.closed;
+      return result.closed;
+    } finally {
+      await this.redis.releaseCloseLock(positionId, lockToken);
+    }
   }
 
   /**
@@ -800,14 +824,18 @@ export class TradingService implements OnModuleInit {
 
       const now = Date.now();
       for (const pos of open) {
-        // 1. Check 90%-to-TP Breakeven for R1 only
+        // Exact execution side: closing LONG sells at Bid; closing SHORT buys back at Ask
+        const exitPrice =
+          pos.side === 'LONG' ? tick.bestBid || tick.price : tick.bestAsk || tick.price;
+
+        // 1. Check 90%-to-TP Breakeven for R1 only (on executable Bid/Ask)
         if (
           pos.rule === 'R1_ROUND50' &&
           !pos.breakevenMoved &&
           pos.takeProfit &&
           checkBreakevenTrigger(
             pos.side,
-            tick.price,
+            exitPrice,
             pos.entryPrice.toString(),
             pos.takeProfit.toString(),
           )
@@ -843,21 +871,21 @@ export class TradingService implements OnModuleInit {
           }
         }
 
-        // 2. Check Time Exit (zero overnight swap)
+        // 2. Check Time Exit (zero overnight swap) on executable Bid/Ask
         if (pos.timeExitAt && now >= pos.timeExitAt.getTime()) {
-          this.logger.log(`Auto time-exit for ${pos.rule} ${pos.id} @ ${tick.price}`);
+          this.logger.log(`Auto time-exit for ${pos.rule} ${pos.id} @ ${exitPrice}`);
           try {
-            await this.closePosition(pos.id, 'TIME_EXIT', tick.price);
+            await this.closePosition(pos.id, 'TIME_EXIT', exitPrice);
           } catch (err) {
             this.logger.debug(`Skipped time-exit for ${pos.id}: ${(err as Error).message}`);
           }
           continue;
         }
 
-        // 3. Check SL / TP
+        // 3. Check SL / TP strictly on executable Bid (LONG) / Ask (SHORT)
         const trigger = checkStopTrigger(
           pos.side,
-          tick.price,
+          exitPrice,
           pos.stopLoss?.toString() ?? null,
           pos.takeProfit?.toString() ?? null,
         );
@@ -865,27 +893,30 @@ export class TradingService implements OnModuleInit {
 
         const effectiveReason: CloseReason =
           trigger === 'STOP_LOSS' && pos.breakevenMoved ? 'BREAKEVEN_SL' : trigger;
-        this.logger.log(`Auto-closing ${pos.rule} ${pos.side} ${pos.id} via ${effectiveReason} @ ${tick.price}`);
+        this.logger.log(`Auto-closing ${pos.rule} ${pos.side} ${pos.id} via ${effectiveReason} @ ${exitPrice}`);
         try {
-          await this.closePosition(pos.id, effectiveReason, tick.price);
+          await this.closePosition(pos.id, effectiveReason, exitPrice);
         } catch (err) {
           this.logger.debug(`Skipped auto-close for ${pos.id}: ${(err as Error).message}`);
         }
       }
 
-      // 4. Evaluate paired Shadow Random Baseline trades on every tick
+      // 4. Evaluate paired Shadow Random Baseline trades on every tick (also on Bid/Ask)
       const openShadows = await this.prisma.shadowTrade.findMany({
         where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', symbol: tick.symbol },
       });
       if (openShadows.length > 0) {
         const account = await this.ensureAccount();
         for (const sh of openShadows) {
+          const shExitPrice =
+            sh.side === 'LONG' ? tick.bestBid || tick.price : tick.bestAsk || tick.price;
+
           if (
             sh.rule === 'R1_ROUND50' &&
             !sh.breakevenMoved &&
             checkBreakevenTrigger(
               sh.side,
-              tick.price,
+              shExitPrice,
               sh.entryPrice.toString(),
               sh.takeProfit.toString(),
             )
@@ -899,20 +930,20 @@ export class TradingService implements OnModuleInit {
           }
 
           let closeReason: CloseReason | null = null;
-          let exitStr = sh.side === 'LONG' ? tick.bestBid : tick.bestAsk;
+          let exitStr = shExitPrice;
 
           if (sh.timeExitAt && now >= sh.timeExitAt.getTime()) {
             closeReason = 'TIME_EXIT';
           } else {
             const trig = checkStopTrigger(
               sh.side,
-              tick.price,
+              shExitPrice,
               sh.stopLoss.toString(),
               sh.takeProfit.toString(),
             );
             if (trig) {
               closeReason = trig === 'STOP_LOSS' && sh.breakevenMoved ? 'BREAKEVEN_SL' : trig;
-              exitStr = trig === 'TAKE_PROFIT' ? sh.takeProfit.toString() : sh.stopLoss.toString();
+              exitStr = shExitPrice;
             }
           }
 
@@ -998,10 +1029,11 @@ export class TradingService implements OnModuleInit {
   }
 
   async transferWallet(dto: TransferWalletDto) {
-    const amount = new Decimal(dto.amountThb);
+    const amount = new Decimal(dto.amountThb).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
     if (amount.lte(0)) throw new BadRequestException('จำนวนเงินต้องมากกว่า 0 บาท');
 
     await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
       const account = await tx.paperAccount.findUniqueOrThrow({
         where: { id: PERSONAL_ACCOUNT_ID },
       });
@@ -1026,24 +1058,22 @@ export class TradingService implements OnModuleInit {
           },
         });
         await tx.ledgerEntry.createMany({
-          data: [
+          data: buildBalancedJournalRows(PERSONAL_ACCOUNT_ID, [
             {
-              accountId: PERSONAL_ACCOUNT_ID,
               wallet: 'VAULT',
               type: 'VAULT_TO_BOT',
-              amountThb: new Prisma.Decimal(amount.neg().toFixed(4)),
-              balanceAfter: new Prisma.Decimal(newVault.toFixed(4)),
+              amountThb: amount.neg(),
+              balanceAfter: newVault,
               memo: `โอนจากตู้เซฟไปให้บอทบริหาร ฿${amount.toFixed(2)}`,
             },
             {
-              accountId: PERSONAL_ACCOUNT_ID,
-              wallet: 'BOT',
+              wallet: 'BOT_FREE',
               type: 'VAULT_TO_BOT',
-              amountThb: new Prisma.Decimal(amount.toFixed(4)),
-              balanceAfter: new Prisma.Decimal(newBot.toFixed(4)),
+              amountThb: amount,
+              balanceAfter: newBot,
               memo: `รับทุนเพิ่มจากตู้เซฟ ฿${amount.toFixed(2)}`,
             },
-          ],
+          ]),
         });
       } else {
         if (amount.gt(bot)) {
@@ -1063,24 +1093,22 @@ export class TradingService implements OnModuleInit {
           },
         });
         await tx.ledgerEntry.createMany({
-          data: [
+          data: buildBalancedJournalRows(PERSONAL_ACCOUNT_ID, [
             {
-              accountId: PERSONAL_ACCOUNT_ID,
-              wallet: 'BOT',
+              wallet: 'BOT_FREE',
               type: 'BOT_TO_VAULT',
-              amountThb: new Prisma.Decimal(amount.neg().toFixed(4)),
-              balanceAfter: new Prisma.Decimal(newBot.toFixed(4)),
+              amountThb: amount.neg(),
+              balanceAfter: newBot,
               memo: `ถอนทุนจากบอทกลับเข้าตู้เซฟ ฿${amount.toFixed(2)}`,
             },
             {
-              accountId: PERSONAL_ACCOUNT_ID,
               wallet: 'VAULT',
               type: 'BOT_TO_VAULT',
-              amountThb: new Prisma.Decimal(amount.toFixed(4)),
-              balanceAfter: new Prisma.Decimal(newVault.toFixed(4)),
+              amountThb: amount,
+              balanceAfter: newVault,
               memo: `รับเงินเก็บเข้าตู้เซฟ ฿${amount.toFixed(2)}`,
             },
-          ],
+          ]),
         });
       }
     });
@@ -1089,10 +1117,11 @@ export class TradingService implements OnModuleInit {
   }
 
   async depositFunds(dto: DepositVaultDto) {
-    const amount = new Decimal(dto.amountThb);
+    const amount = new Decimal(dto.amountThb).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
     if (amount.lte(0)) throw new BadRequestException('จำนวนเงินฝากต้องมากกว่า 0 บาท');
 
     await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
       const account = await tx.paperAccount.findUniqueOrThrow({
         where: { id: PERSONAL_ACCOUNT_ID },
       });
@@ -1120,28 +1149,34 @@ export class TradingService implements OnModuleInit {
         },
       });
 
-      const entries: Prisma.LedgerEntryCreateManyInput[] = [];
+      const legs = [];
       if (toVault.gt(0)) {
-        entries.push({
-          accountId: PERSONAL_ACCOUNT_ID,
-          wallet: 'VAULT',
-          type: 'DEPOSIT',
-          amountThb: new Prisma.Decimal(toVault.toFixed(4)),
-          balanceAfter: new Prisma.Decimal(newVault.toFixed(4)),
+        legs.push({
+          wallet: 'VAULT' as const,
+          type: 'DEPOSIT' as const,
+          amountThb: toVault,
+          balanceAfter: newVault,
           memo: `ฝากเงินจำลองเข้าตู้เซฟ +฿${toVault.toFixed(2)}`,
         });
       }
       if (toBot.gt(0)) {
-        entries.push({
-          accountId: PERSONAL_ACCOUNT_ID,
-          wallet: 'BOT',
-          type: 'DEPOSIT',
-          amountThb: new Prisma.Decimal(toBot.toFixed(4)),
-          balanceAfter: new Prisma.Decimal(newBot.toFixed(4)),
+        legs.push({
+          wallet: 'BOT_FREE' as const,
+          type: 'DEPOSIT' as const,
+          amountThb: toBot,
+          balanceAfter: newBot,
           memo: `ฝากเงินจำลองเข้าพอร์ตบอท +฿${toBot.toFixed(2)}`,
         });
       }
-      await tx.ledgerEntry.createMany({ data: entries });
+      legs.push({
+        wallet: 'EXTERNAL' as const,
+        type: 'DEPOSIT' as const,
+        amountThb: amount.neg(),
+        memo: `แหล่งเงินฝากภายนอก -฿${amount.toFixed(2)}`,
+      });
+      await tx.ledgerEntry.createMany({
+        data: buildBalancedJournalRows(PERSONAL_ACCOUNT_ID, legs),
+      });
     });
 
     return this.getAccountState();
@@ -1471,13 +1506,14 @@ export class TradingService implements OnModuleInit {
   }
 
   async resetAccount(dto: ResetAccountDto) {
-    const vault = new Decimal(dto.vaultThb);
-    const bot = new Decimal(dto.botThb);
+    const vault = new Decimal(dto.vaultThb).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+    const bot = new Decimal(dto.botThb).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
     if (vault.lt(0) || bot.lt(100)) {
       throw new BadRequestException('เงินพอร์ตบอทตั้งต้นต้องอย่างน้อย ฿100');
     }
 
     await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
       await tx.shadowTrade.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID } });
       await tx.position.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID } });
       await tx.ledgerEntry.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID } });
@@ -1496,25 +1532,31 @@ export class TradingService implements OnModuleInit {
           botEnabled: true,
         },
       });
+      const resetLegs = [];
+      if (vault.gt(0)) {
+        resetLegs.push({
+          wallet: 'VAULT' as const,
+          type: 'RESET' as const,
+          amountThb: vault,
+          balanceAfter: vault,
+          memo: `รีเซ็ตตู้เซฟตั้งต้น ฿${vault.toFixed(2)}`,
+        });
+      }
+      resetLegs.push({
+        wallet: 'BOT_FREE' as const,
+        type: 'RESET' as const,
+        amountThb: bot,
+        balanceAfter: bot,
+        memo: `รีเซ็ตพอร์ตบอทตั้งต้น ฿${bot.toFixed(2)}`,
+      });
+      resetLegs.push({
+        wallet: 'EXTERNAL' as const,
+        type: 'RESET' as const,
+        amountThb: vault.plus(bot).neg(),
+        memo: `แหล่งทุนตั้งต้นหลังรีเซ็ต -฿${vault.plus(bot).toFixed(2)}`,
+      });
       await tx.ledgerEntry.createMany({
-        data: [
-          {
-            accountId: PERSONAL_ACCOUNT_ID,
-            wallet: 'VAULT',
-            type: 'RESET',
-            amountThb: new Prisma.Decimal(vault.toFixed(4)),
-            balanceAfter: new Prisma.Decimal(vault.toFixed(4)),
-            memo: `รีเซ็ตตู้เซฟตั้งต้น ฿${vault.toFixed(2)}`,
-          },
-          {
-            accountId: PERSONAL_ACCOUNT_ID,
-            wallet: 'BOT',
-            type: 'RESET',
-            amountThb: new Prisma.Decimal(bot.toFixed(4)),
-            balanceAfter: new Prisma.Decimal(bot.toFixed(4)),
-            memo: `รีเซ็ตพอร์ตบอทตั้งต้น ฿${bot.toFixed(2)}`,
-          },
-        ],
+        data: buildBalancedJournalRows(PERSONAL_ACCOUNT_ID, resetLegs),
       });
     });
 

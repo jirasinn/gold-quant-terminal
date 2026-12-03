@@ -242,9 +242,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     // 4. Daily Summary Webhook at 20:05 UTC (03:05 BKK, right after all R1/R3 trades auto-close)
     if (clock.isWeekdayUtc && utcHour === 20 && now.getUTCMinutes() >= 5) {
       const summaryKey = `gt:bot:daily-summary:${clock.utcDayKey}`;
-      const alreadySent = await this.redis.getJson<{ sent: boolean }>(summaryKey);
-      if (!alreadySent) {
-        await this.redis.setJson(summaryKey, { sent: true }, 129_600);
+      const acquired = await this.redis.acquireOnceKey(summaryKey, 129_600);
+      if (acquired) {
         const res = await this.trading.sendDailySummary(false);
         if (res.sent) {
           this.pushLog(
@@ -253,6 +252,9 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
             'ส่งสรุปพอร์ตประจำวัน 03:05 น. เข้า Webhook เรียบร้อยแล้ว',
             'Sent 03:05 BKK daily portfolio summary to Webhook',
           );
+        } else if (res.skipped !== 'DISABLED') {
+          // Release key so a transient webhook failure can retry on the next tick
+          await this.redis.releaseKey(summaryKey);
         }
       }
     }

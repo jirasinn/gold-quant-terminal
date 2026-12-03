@@ -729,6 +729,14 @@
           .join('')
       : `<tr><td colspan="10" class="muted" style="text-align:center;padding:18px;">ยังไม่มีประวัติไม้ในโหมดนี้</td></tr>`;
 
+    const walletBadges = {
+      VAULT: '<span class="pill pill-good">VAULT ตู้เซฟ</span>',
+      BOT_FREE: '<span class="pill pill-gold">BOT_FREE</span>',
+      BOT_MARGIN: '<span class="pill pill-warn">BOT_MARGIN</span>',
+      MARKET_PNL: '<span class="pill pill-blue">MARKET_PNL</span>',
+      FEES: '<span class="pill pill-bad">FEES</span>',
+      EXTERNAL: '<span class="pill">EXTERNAL</span>',
+    };
     $('ledger-body').innerHTML = j.ledger.length
       ? j.ledger
           .map((l) => {
@@ -736,15 +744,17 @@
               month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
             });
             const amt = Number(l.amountThb || 0);
-            const walletTag = l.wallet === 'VAULT'
-              ? '<span class="pill pill-good">ตู้เซฟ</span>'
-              : '<span class="pill pill-gold">พอร์ตบอท</span>';
+            const walletTag = walletBadges[l.wallet] || `<span class="pill">${l.wallet}</span>`;
+            const balText =
+              l.balanceAfter !== null && l.balanceAfter !== undefined
+                ? fmtThb(l.balanceAfter)
+                : '—';
             return `<tr>
               <td class="mono">${dt}</td>
               <td>${walletTag}</td>
               <td class="mono">${l.type}</td>
               <td class="mono ${amt >= 0 ? 'pos' : 'neg'}">${amt >= 0 ? '+' : ''}${fmtThb(amt)}</td>
-              <td class="mono">${fmtThb(l.balanceAfter)}</td>
+              <td class="mono">${balText}</td>
               <td>${l.memo || '—'}</td>
             </tr>`;
           })
@@ -1051,8 +1061,12 @@
         $('rp-skimmed').textContent = `ตัดกำไรเข้าเซฟ ${rp.skimEventsCount} ครั้ง (+${fmtThb(rp.totalSkimmedToVaultThb)})`;
         $('rp-bot').textContent = `${fmtThb(rp.startBotThb)} → ${fmtThb(rp.endBotThb)}`;
         $('rp-total').textContent = `รวม 2 กระเป๋าจบที่ ${fmtThb(rp.endTotalThb)}`;
-        $('rp-r').textContent = `${Number(rp.botQuant.totalR) >= 0 ? '+' : ''}${rp.botQuant.totalR}R vs ${Number(rp.shadowQuant.totalR) >= 0 ? '+' : ''}${rp.shadowQuant.totalR}R`;
-        $('rp-tstat').textContent = `t=${rp.botQuant.tStat} · เหนือสุ่ม ${Number(rp.edgeOverRandomR) >= 0 ? '+' : ''}${rp.edgeOverRandomR}R`;
+        const mc = rp.shadowMonteCarlo;
+        const shadowRef = mc ? `${mc.medianTotalR}R (med ${mc.seeds}x)` : `${rp.shadowQuant.totalR}R`;
+        $('rp-r').textContent = `${Number(rp.botQuant.totalR) >= 0 ? '+' : ''}${rp.botQuant.totalR}R vs ${shadowRef}`;
+        $('rp-tstat').textContent = mc
+          ? `t=${rp.botQuant.tStat} · เหนือสุ่ม ${Number(rp.edgeOverRandomR) >= 0 ? '+' : ''}${rp.edgeOverRandomR}R (ชนะ ${mc.botBeatPct}% ของ 100 สุ่ม)`
+          : `t=${rp.botQuant.tStat} · เหนือสุ่ม ${Number(rp.edgeOverRandomR) >= 0 ? '+' : ''}${rp.edgeOverRandomR}R`;
         $('rp-cost').textContent = `${rp.mt5TotalR}R vs ${rp.spotTotalR}R`;
         $('rp-cost-delta').textContent = `Spot กินขอบต่าง ${rp.costDeltaR}R`;
         $('rp-dd').textContent = `${rp.maxDrawdownPct}%${rp.circuitBreakerTripped ? ' (CB ลั่น!)' : ''}`;

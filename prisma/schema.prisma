@@ -57,7 +57,11 @@ enum StrategyRule {
 
 enum WalletBucket {
   VAULT
-  BOT
+  BOT_FREE
+  BOT_MARGIN
+  MARKET_PNL
+  FEES
+  EXTERNAL
 }
 
 enum LedgerEntryType {
@@ -68,6 +72,7 @@ enum LedgerEntryType {
   MARGIN_LOCK
   MARGIN_RELEASE
   REALIZED_PNL
+  EXECUTION_FEE
   RESET
 }
 
@@ -155,18 +160,20 @@ model Position {
 
 model LedgerEntry {
   id           String          @id @default(cuid())
+  journalId    String          @map("journal_id")
   accountId    String          @default("personal") @map("account_id")
   positionId   String?         @map("position_id")
-  wallet       WalletBucket    @default(BOT)
+  wallet       WalletBucket    @default(BOT_FREE)
   type         LedgerEntryType
   amountThb    Decimal         @map("amount_thb") @db.Decimal(18, 4)
-  balanceAfter Decimal         @map("balance_after") @db.Decimal(18, 4)
+  balanceAfter Decimal?        @map("balance_after") @db.Decimal(18, 4)
   memo         String?
   createdAt    DateTime        @default(now()) @map("created_at")
 
   account      PaperAccount    @relation(fields: [accountId], references: [id], onDelete: Cascade)
 
   @@index([accountId, createdAt(sort: Desc)])
+  @@index([journalId])
   @@map("ledger_entries")
 }
 
