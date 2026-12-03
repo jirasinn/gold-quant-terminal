@@ -23,6 +23,9 @@ RUN npx prisma generate
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/public ./public
 
+RUN chown -R node:node /app
+USER node
+
 EXPOSE 3005
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD wget -qO- http://127.0.0.1:3005/api/health || exit 1

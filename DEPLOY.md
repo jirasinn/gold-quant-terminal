@@ -4,12 +4,12 @@ Run the complete **2-way Microservices Stack** (`gold-quant-terminal` NestJS + `
 
 ```text
 Your Phone (LINE App)
-   ↕  HTTPS (Free Cloudflare Tunnel -> /webhook & LINE Push API)
-line-webhook-bot-go (Go :8080 · HMAC-SHA256 · Redis Dedupe · Owner Auth)
-   ↕  Internal Docker Network (zero public exposure)
-gold-quant-terminal (NestJS :3005 · R1/R3 Engine · Dual-Wallet Ledger)
+   ↕  HTTPS (Free Cloudflare Tunnel -> ONLY :8080 /webhook)
+line-webhook-bot-go (Go :8080 public /webhook · :8081 internal /api/notify)
+   ↕  Internal Docker Network (zero public exposure · X-Notify-Key + X-API-Key)
+gold-quant-terminal (NestJS :3005 · R1/R3 Engine · True Double-Entry Ledger)
    ↕  Internal Docker Network
-PostgreSQL 16 + Redis 7
+PostgreSQL 16 (prisma migrate deploy) + Redis 7
 ```
 
 ---
@@ -65,7 +65,7 @@ curl http://127.0.0.1:3005/api/health
    - Click **Verify** (should return `Success`) and toggle **Use webhook = ON**.
 3. Open your dashboard (`http://<tailscale-ip>:3005`) → **กระเป๋า & ตั้งค่า**:
    - Select **`LINE ผ่าน Go Bot`**
-   - Set **Go LINE Bot URL** to `http://line-bot:8080/api/notify`
+   - Set **Go LINE Bot URL** to `http://line-bot:8081/api/notify` (internal-only port, unreachable from Cloudflare Tunnel)
    - Paste your `NOTIFY_API_KEY` → click **ทดสอบส่งเข้า LINE ทันที**!
 4. Open LINE on your phone and text your bot:
    - `พอร์ต` (or `status`) → instant Flex Card with live Safe Vault, Bot Wallet & R1 levels!

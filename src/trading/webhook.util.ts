@@ -35,7 +35,7 @@ const LINE_HEX_COLORS: Record<WebhookAlertPayload['color'], string> = {
 };
 
 export const LINE_PUSH_API_URL = 'https://api.line.me/v2/bot/message/push';
-export const DEFAULT_LINE_BRIDGE_URL = 'http://127.0.0.1:8080/api/notify';
+export const DEFAULT_LINE_BRIDGE_URL = 'http://127.0.0.1:8081/api/notify';
 
 export function isDiscordWebhookUrl(url: string): boolean {
   return /^https:\/\/(ptb\.|canary\.)?(discord|discordapp)\.com\/api\/webhooks\//i.test(

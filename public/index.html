@@ -628,8 +628,8 @@
 
           <div id="notify-fields-bridge" class="notify-group">
             <label class="field">
-              <span>Go LINE Bot URL (line-webhook-bot-go)</span>
-              <input type="url" id="inp-bridge-url" value="http://127.0.0.1:8080/api/notify" placeholder="http://127.0.0.1:8080/api/notify" />
+              <span>Go LINE Bot URL (Internal Port 8081)</span>
+              <input type="url" id="inp-bridge-url" value="http://127.0.0.1:8081/api/notify" placeholder="http://127.0.0.1:8081/api/notify" />
             </label>
             <div class="form-row-2">
               <label class="field">
@@ -637,8 +637,8 @@
                 <input type="text" id="inp-line-uid-bridge" placeholder="Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" />
               </label>
               <label class="field">
-                <span>X-Notify-Key (ถ้าตั้งใน .env Go Bot)</span>
-                <input type="password" id="inp-notify-key" placeholder="เว้นว่างได้ถ้าไม่ได้ตั้ง" />
+                <span>X-Notify-Key (ต้องตรงกับ NOTIFY_API_KEY ใน Go Bot)</span>
+                <input type="password" id="inp-notify-key" placeholder="ระบุ NOTIFY_API_KEY ที่ตั้งไว้ (Fail-Closed)" />
               </label>
             </div>
           </div>
@@ -678,7 +678,7 @@
           <div class="guide-box">
             <strong>วิธีต่อกับ <code>line-webhook-bot-go</code> ที่คุณทำไว้ (แนะนำ):</strong>
             <ol>
-              <li>ใส่ <code>LINE_CHANNEL_SECRET</code> และ <code>LINE_CHANNEL_ACCESS_TOKEN</code> ใน <code>.env</code> ของ <code>line-webhook-bot-go</code> แล้วรัน <code>go run ./cmd/server</code> (พอร์ต 8080)</li>
+              <li>ใส่ <code>LINE_CHANNEL_SECRET</code>, <code>LINE_CHANNEL_ACCESS_TOKEN</code> และ <code>NOTIFY_API_KEY</code> ใน <code>.env</code> ของ <code>line-webhook-bot-go</code> แล้วรัน <code>go run ./cmd/server</code> (พอร์ต 8080 สำหรับ LINE Webhook · พอร์ต 8081 สำหรับ internal <code>/api/notify</code>)</li>
               <li>ทักแชทหา LINE OA ของคุณแล้วพิมพ์ <code>myid</code> → บอทจะตอบ <code>User ID (U...)</code> กลับมาให้ก๊อปปี้มาแปะด้านบน (หรือใส่ <code>LINE_DEFAULT_USER_ID</code> ใน <code>.env</code> ของ Go Bot ก็ได้)</li>
               <li>กดปุ่ม <b>ทดสอบส่งเข้า LINE ทันที</b> → การ์ด Flex Message จะเด้งเข้ามือถือทันที!</li>
             </ol>

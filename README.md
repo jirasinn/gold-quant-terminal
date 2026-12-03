@@ -18,7 +18,7 @@ Most retail trading bots fail for two engineering and statistical reasons:
 1. **Discretionary / LLM direction guessing behaves like a coin flip** — empirical multi-regime gold studies show deterministic rules with proper volatility sizing and zero-overnight-swap exits outperform ad-hoc signals and avoid spread decay.
 2. **Demo trading apps cut corners on FinTech correctness** — using IEEE-754 floating-point math for money, lacking race-condition guards on concurrent tick-vs-manual position closes, ignoring bid/ask spread drag, and failing to separate simulated test trades from live forward-test statistics.
 
-**Gold Quant Terminal** focuses on a single asset (**Gold — `PAXGUSDT` live proxy + live `USD/THB` Thai 96.5% conversion**) and implements production-grade FinTech backend mechanics end-to-end.
+**Gold Quant Terminal** focuses on a single asset (**Gold — `PAXGUSDT` live proxy + live `USD/THB` Thai 96.5% conversion**) and implements production-minded FinTech backend mechanics end-to-end.
 
 ---
 
@@ -49,8 +49,8 @@ flowchart LR
     end
 
     subgraph Infra["Persistence & Concurrency"]
-        PG[("PostgreSQL 16 + Prisma<br/>PaperAccount · Position · LedgerEntry")]
-        RD[("Redis 7<br/>Atomic Close Lock (SET NX EX)<br/>Daily Bot State Persistence")]
+        PG[("PostgreSQL 16 + Prisma Migrations<br/>SELECT ... FOR UPDATE<br/>True Double-Entry Ledger (SUM = 0)")]
+        RD[("Redis 7<br/>Tokenized Lua Close Lock<br/>Atomic SET NX Daily Dedupe")]
     end
 
     subgraph Client["4-Page Editorial Dashboard + LINE Alerts"]
@@ -74,22 +74,27 @@ flowchart LR
 ## Key FinTech Engineering Highlights
 
 - **Exact Financial Arithmetic (`decimal.js` + `Decimal(18, 8)`):** Every balance, margin lock, fractional ounce quantity, execution cost, R-multiple, and dual-wallet transfer uses arbitrary-precision `Decimal` math — zero floating-point drift.
-- **Double-Entry Dual-Wallet Ledger (`VAULT` + `BOT`):**
+- **True Double-Entry Dual-Wallet Ledger (`VAULT`, `BOT_FREE`, `BOT_MARGIN`, `MARKET_PNL`, `FEES`, `EXTERNAL`):**
+  - Every money-moving transaction writes balanced debit/credit legs sharing a `journalId` where $\sum \text{amountThb} \equiv 0.0000$ (enforced synchronously before DB write via `buildBalancedJournalRows` with zero silent `max(0, ...)` clamping).
   - Separates protected savings (**Safe Vault**) from active trading capital (**Bot Wallet**).
   - Portfolio-level **+5% Profit Skimming** runs strictly *after* trade closure (never shrinking in-trade Take Profit) with 3 switchable policies: `HYBRID_50_50` (50% to Vault / 50% compound), `SKIM_100`, or `COMPOUND`.
   - **Max Drawdown Circuit Breaker (`-15%` default):** Automatically adjusts Peak Equity when profits are skimmed to the Vault (so profit-taking never triggers a false drawdown), and halts auto-entries if Bot drawdown reaches the threshold while leaving the Safe Vault untouched.
-- **Race-Condition & Restart Safety (`Redis 7`):**
-  - `acquireCloseLock(positionId)` uses atomic `SET key 1 EX 15 NX` to prevent double-close races when a live tick SL/TP trigger and a manual close request arrive in the same millisecond.
-  - Daily `R1` consumed `$50` levels and `R3` evaluated morning slots persist in Redis (`gt:bot:daily:<utcDayKey>`) with 36h TTL so mid-day server restarts never duplicate entries.
+- **Concurrency, Locking & Restart Safety (`PostgreSQL 16` + `Redis 7`):**
+  - Every balance mutation (`openBotPosition`, `closePosition`, `transferWallet`, `depositFunds`, `resetAccount`) acquires a PostgreSQL row-level `SELECT ... FOR UPDATE` lock inside `$transaction` to prevent lost-update races under `READ COMMITTED`.
+  - `acquireCloseLock(positionId)` acquires a tokenized Redis `SET key <uuid> EX 15 NX` lock and releases it strictly in `finally` via an atomic Lua compare-and-del script (with `STRICT_REDIS_LOCKS=true` fail-closed mode in production).
+  - Daily summary notifications use atomic `SET NX EX` (`acquireOnceKey`) and daily `R1`/`R3` consumed slots persist in Redis (`gt:bot:daily:<utcDayKey>`) so mid-day restarts never duplicate entries.
 - **Live Bid/Ask Execution & Parallel Cost Drag Modeling:**
-  - Streams Binance `paxgusdt@miniTicker` + `paxgusdt@bookTicker` simultaneously (`BUY` enters at `bestAsk` / closes at `bestBid`; `SELL` enters at `bestBid` / closes at `bestAsk`).
+  - Streams Binance `paxgusdt@miniTicker` + `paxgusdt@bookTicker` simultaneously. Entries, manual closes, **and** automated tick-by-tick SL/TP/90%-BE/Time-Exits all evaluate and fill strictly on executable `bestBid` (LONG exit / SHORT entry) and `bestAsk` (LONG entry / SHORT exit) — ignoring last-trade wicks.
   - Scores every closed position under **both** `MT5 Raw ($0.25/oz)` and `Binance Spot (0.10%/side)` side-by-side so the exact fee drag in `R` is always visible.
+- **Security & Production Hardening:**
+  - Mutating REST endpoints are protected by constant-time `ApiKeyGuard` (`X-API-Key` / `Authorization: Bearer`) when `API_KEY` is configured, paired with explicit `CORS_ORIGIN` restrictions and a non-root `USER node` Docker image.
+  - Database schema changes apply via versioned SQL migrations (`npx prisma migrate deploy`), and the Go LINE bridge isolates internal `/api/notify` on a dedicated fail-closed port (`:8081`) unreachable from the public Cloudflare Tunnel (`:8080`).
 - **Deterministic Quant Rules & Clean Forward-Test Hygiene:**
   - **R1 ($50 Round-Number Breakout):** Anchors at `07:00 UTC` (`14:00 BKK`) with `ATR(14, Wilder)` on `06:00 UTC` H1 bar; `SL = max(1.5 × ATR, $2.5)`, `TP = 2R`, moves SL to breakeven strictly at **90% to TP**, and force-closes at `6h` or `19:55 UTC` (`02:55 BKK`) for zero overnight swap.
   - **R3 (London Morning Momentum):** Evaluates `(H1 Close - 00:00 UTC Open) / ATR(14, Wilder)` at `07:00` and `09:00 UTC` (`14:00` & `16:00 BKK`), guarded by a **D1 Macro Regime Filter** (`Close > 40d ago` and `Close > SMA200`) that automatically pauses `R3` in `BEAR` regimes; closes by `20:00 UTC` (`03:00 BKK`).
   - **Simulation Isolation (`isSimulated`):** Practice/simulated positions are strictly tagged and filtered out of live forward-test `R-multiple` and `t-stat` calculations.
-  - **Shadow Random Baseline & 60-Day H1 Replay:** Every `R1`/`R3` entry automatically spawns a paired 50/50 coin-flip `ShadowTrade` with identical SL/TP and time-exit rules, plotted live side-by-side on a Dual-Line `R` Equity Curve — plus a non-destructive 30/60/90-day Binance H1 historical replay simulator.
-  - **LINE Messaging API Flex Cards (Microservice Bridge + Direct Push):** Integrates directly with [`line-webhook-bot-go`](https://github.com/jirasinn/line-webhook-bot-go) (`POST /api/notify` with `X-Notify-Key` auth) so LINE Channel Access Tokens stay isolated in the Go notification service, plus optional Direct LINE Push API and Discord/Generic webhooks across all 5 events (Open, 90% BE, Close + Skim, Circuit Breaker, and 03:05 BKK Daily Summary).
+  - **Shadow Random Baseline & 60-Day H1 Replay (100-Seed Monte Carlo):** Every `R1`/`R3` entry spawns a paired 50/50 coin-flip `ShadowTrade` with identical SL/TP and time-exit rules, plus a non-destructive 30/60/90-day Binance H1 historical replay simulator with entry half-spread slippage and a 100-seed Monte Carlo random baseline.
+  - **LINE Messaging API Flex Cards (Microservice Bridge + Direct Push):** Integrates directly with [`line-webhook-bot-go`](https://github.com/jirasinn/line-webhook-bot-go) (`POST http://line-bot:8081/api/notify` with required `X-Notify-Key`) so LINE Channel Access Tokens stay isolated in the Go notification service, plus optional Direct LINE Push API and Discord/Generic webhooks across all 5 events (Open, 90% BE, Close + Skim, Circuit Breaker, and 03:05 BKK Daily Summary).
 
 ---
 
@@ -133,13 +138,14 @@ docker compose up -d
 cp .env.example .env
 npm install
 npx prisma generate
-npx prisma db push
+npx prisma migrate deploy
 ```
 
-### 3. Run Tests & Start Server
+### 3. Run Unit + Real PostgreSQL/Redis Integration Tests & Start Server
 ```bash
 npm run typecheck
 npm test
+RUN_INTEGRATION_TESTS=true STRICT_REDIS_LOCKS=true npm test -- --runInBand
 npm run build
 npm run start:prod
 ```
@@ -154,13 +160,21 @@ See **[`DEPLOY.md`](DEPLOY.md)** for the 1-command production stack (`docker-com
 
 ## Verification & Quality Gates
 
-All core math and deterministic rules are covered by Jest unit tests ([`src/trading/trading.spec.ts`](src/trading/trading.spec.ts)):
-- Exact Decimal P&L & SL/TP triggers (`LONG` / `SHORT`)
-- Thai 96.5% Gold fair value & Bangkok session classification
-- Wilder's `ATR(14)`, `SMA`, `EMA`, and `RSI(14)`
-- `R1` `$50` breakout levels, `R3` morning momentum, and `D1 Macro` (`BULL` / `MIXED` / `BEAR`)
-- `90%`-to-TP breakeven trigger & zero-overnight-swap time exits
-- `MT5 Raw` vs `Binance Spot` cost drag, `+5%` Profit Skimming (`HYBRID_50_50` / `SKIM_100` / `COMPOUND`), and `t-stat` calculation
+GitHub Actions CI (`.github/workflows/ci.yml`) boots real **`postgres:16-alpine`** and **`redis:7-alpine`** service containers on every push, applies versioned SQL migrations (`prisma migrate deploy`), and runs **22 Jest tests** across unit + integration suites:
+- **Unit suite ([`src/trading/trading.spec.ts`](src/trading/trading.spec.ts)):** Exact Decimal P&L & SL/TP, Thai 96.5% Gold calc, Wilder ATR(14)/EMA/SMA/RSI, R1/R3/D1 Macro rules, 90% BE & zero-overnight time exits, MT5 vs Spot cost drag, `+5%` Profit Skimming, 100-seed Monte Carlo Replay, True Double-Entry `SUM === 0.0000` enforcement, `ApiKeyGuard` (`401`), and Bid/Ask auto-exit ignoring last-trade wicks.
+- **PostgreSQL + Redis Integration suite ([`src/trading/trading.integration.spec.ts`](src/trading/trading.integration.spec.ts)):**
+  - Fires 8 concurrent opens + 2 concurrent transfers + concurrent closes/deposits against real PostgreSQL 16 and proves `SUM(ALL ledger_entries) === 0.0000`, every `journalId === 0.0000`, `BOT_FREE === botBalanceThb`, `VAULT === vaultBalanceThb`, and `BOT_MARGIN === SUM(open margin)` with zero lost updates.
+  - Fires 5 concurrent `closePosition` calls on one position and proves exactly 1 succeeds and 4 reject (zero double-credit).
+  - Verifies live DB auto-exit strictly on `bestBid`/`bestAsk`, tokenized Lua Redis lock ownership, and atomic `SET NX` daily summary dedupe under 10 concurrent contenders.
+
+---
+
+## Known Limitations & Statistical Caveats
+
+- **PAXG vs Spot XAUUSD Basis:** Live streaming uses Binance `PAXGUSDT` (tokenized gold) as a free, no-auth proxy for spot gold; during crypto liquidity events PAXG can temporarily diverge from institutional XAUUSD spreads and tick microstructure.
+- **Fixed `$50` Round-Number Grid Scale:** The `$50` spacing in R1 represents ~2.5% when gold trades at `$2,000` vs ~1.1% at `$4,500`; future work should evaluate percentage-scaled or ATR-scaled round increments across price regimes.
+- **Short Replay Sample Power (`N < 50`, `t < 2`):** A 60-day H1 replay yields ~30–50 trades, which is **not statistically significant** on its own (`|t| < 2.0`). Treat 60-day replay purely as a sanity check on execution mechanics and cost drag — collect **≥ 200–300 live paper forward-test trades** before drawing edge conclusions.
+- **H1 Replay Bar Approximation:** Historical H1 replay models entry half-spread slippage and conservative SL-first bar ordering, whereas real intrabar tick sequencing and weekend gap slippage can differ from H1 OHLC candles.
 
 ---
 
