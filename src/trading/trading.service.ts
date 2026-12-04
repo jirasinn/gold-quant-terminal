@@ -19,7 +19,6 @@ import { classifyBangkokSession, PRIMARY_SYMBOL } from '../config/assets.config'
 import { POSITION_CLOSED_EVENT } from '../market/market.gateway';
 import { GOLD_TICK_EVENT, GoldTick, MarketService } from '../market/market.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { RedisService } from '../redis/redis.service';
 import {
   DepositVaultDto,
   OpenPositionDto,
@@ -42,8 +41,10 @@ import {
   buildLineBridgeBody,
   buildLineFlexPushBody,
   buildWebhookBody,
-  DEFAULT_LINE_BRIDGE_URL,
   LINE_PUSH_API_URL,
+  maskWebhookUrl,
+  resolveLineBridgeUrl,
+  resolveNotifyApiKey,
   WebhookAlertPayload,
 } from './webhook.util';
 
@@ -60,7 +61,20 @@ export interface OpenBotPositionParams {
   setupTag: string;
   entryNote: string;
   timeExitAt: Date | null;
+  /**
+   * Live-bot entry rules checked INSIDE the locked transaction, so they stay atomic even if two
+   * ticks (or two instances) race. Only BotService passes these, and only for live R1/R3 entries.
+   */
+  liveGuards?: {
+    /** Reject when this many LIVE positions of the same rule are already open. */
+    maxOpenSameRule?: number;
+    /** Reject when a LIVE R1/R3 position on the opposite side is open (never trade against yourself). */
+    forbidOppositeBotSide?: boolean;
+  };
 }
+
+/** Explicit interactive-transaction limits (Prisma defaults: maxWait 2s, timeout 5s). */
+export const MONEY_TX_OPTIONS = { maxWait: 5_000, timeout: 10_000 } as const;
 
 @Injectable()
 export class TradingService implements OnModuleInit {
@@ -69,7 +83,6 @@ export class TradingService implements OnModuleInit {
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly redis: RedisService,
     private readonly market: MarketService,
     private readonly events: EventEmitter2,
   ) {}
@@ -150,16 +163,21 @@ export class TradingService implements OnModuleInit {
     let totalUnrealizedPnlThb = new Decimal(0);
 
     const enrichedOpen = openPositions.map((p) => {
-      const marginThb = new Decimal(p.marginUsedThb.toString());
-      totalMarginUsedThb = totalMarginUsedThb.plus(marginThb);
+      // SIM (practice) positions are shown but never count toward real balances or equity
+      const countsTowardBalances = !p.isSimulated;
+      if (countsTowardBalances) {
+        totalMarginUsedThb = totalMarginUsedThb.plus(p.marginUsedThb.toString());
+      }
 
       const unrealizedUsd = latest
         ? computePositionPnl(p.side, p.entryPrice.toString(), latest.price, p.quantity.toString())
         : new Decimal(0);
       const unrealizedThb = unrealizedUsd.mul(fx);
 
-      totalUnrealizedPnlUsd = totalUnrealizedPnlUsd.plus(unrealizedUsd);
-      totalUnrealizedPnlThb = totalUnrealizedPnlThb.plus(unrealizedThb);
+      if (countsTowardBalances) {
+        totalUnrealizedPnlUsd = totalUnrealizedPnlUsd.plus(unrealizedUsd);
+        totalUnrealizedPnlThb = totalUnrealizedPnlThb.plus(unrealizedThb);
+      }
 
       const initRiskUsd = new Decimal(p.initialRiskUsd.toString());
       const unrealizedR = initRiskUsd.gt(0) ? unrealizedUsd.div(initRiskUsd) : new Decimal(0);
@@ -246,10 +264,12 @@ export class TradingService implements OnModuleInit {
         circuitBreakerTripped: account.circuitBreakerTripped,
         circuitBreakerReason: account.circuitBreakerReason,
         notifyChannel: account.notifyChannel,
-        notifyWebhookUrl: account.notifyWebhookUrl,
+        hasNotifyWebhookUrl: Boolean(account.notifyWebhookUrl),
+        notifyWebhookUrlMasked: maskWebhookUrl(account.notifyWebhookUrl),
+        lineBridgeUrl: resolveLineBridgeUrl(),
         lineUserId: account.lineUserId,
         hasLineToken: Boolean(account.lineChannelToken || process.env.LINE_CHANNEL_ACCESS_TOKEN),
-        hasNotifyApiKey: Boolean(account.notifyApiKey),
+        hasNotifyApiKey: Boolean(resolveNotifyApiKey(account.notifyApiKey)),
         notifyOnOpen: account.notifyOnOpen,
         notifyOnBreakeven: account.notifyOnBreakeven,
         notifyOnClose: account.notifyOnClose,
@@ -276,6 +296,8 @@ export class TradingService implements OnModuleInit {
     const fx = new Decimal(this.market.getUsdThb());
     const session = classifyBangkokSession(new Date());
 
+    const isSimulated = Boolean(params.isSimulated);
+
     const created = await this.prisma.$transaction(async (tx) => {
       // Row-level lock prevents lost-update races under PostgreSQL READ COMMITTED
       await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
@@ -283,12 +305,33 @@ export class TradingService implements OnModuleInit {
         where: { id: PERSONAL_ACCOUNT_ID },
       });
 
-      const botFree = new Decimal(account.botBalanceThb.toString());
-      const openPos = await tx.position.findMany({
-        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
-        select: { marginUsedThb: true },
+      const liveOpen = await tx.position.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
+        select: { marginUsedThb: true, rule: true, side: true },
       });
-      const openMargin = openPos.reduce(
+
+      if (!isSimulated && params.liveGuards) {
+        const { maxOpenSameRule, forbidOppositeBotSide } = params.liveGuards;
+        if (maxOpenSameRule !== undefined) {
+          const sameRule = liveOpen.filter((p) => p.rule === params.rule).length;
+          if (sameRule >= maxOpenSameRule) {
+            throw new BadRequestException(
+              `${params.rule}: already ${sameRule} live positions open (max ${maxOpenSameRule})`,
+            );
+          }
+        }
+        if (
+          forbidOppositeBotSide &&
+          liveOpen.some(
+            (p) => (p.rule === 'R1_ROUND50' || p.rule === 'R3_MORNING') && p.side !== params.side,
+          )
+        ) {
+          throw new BadRequestException(`${params.rule}: opposite live bot position is open`);
+        }
+      }
+
+      const botFree = new Decimal(account.botBalanceThb.toString());
+      const openMargin = liveOpen.reduce(
         (acc, p) => acc.plus(p.marginUsedThb.toString()),
         new Decimal(0),
       );
@@ -296,7 +339,8 @@ export class TradingService implements OnModuleInit {
 
       const riskPct = new Decimal(account.riskPerTradePct.toString());
       const riskThb = botEquityBase.mul(riskPct).div(100).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-      if (riskThb.lte(0) || riskThb.gt(botFree)) {
+      // SIM positions are sized like live ones (so R-multiples are comparable) but never lock money
+      if (riskThb.lte(0) || (!isSimulated && riskThb.gt(botFree))) {
         throw new BadRequestException(
           `เงินในพอร์ตบอทไม่พอเปิดไม้ (เหลือ ฿${botFree.toFixed(2)}, ต้องการกันความเสี่ยง ฿${riskThb.toFixed(2)})`,
         );
@@ -306,17 +350,19 @@ export class TradingService implements OnModuleInit {
       const quantityOz = riskUsd.div(slDist);
       const newBotFree = botFree.minus(riskThb);
 
-      await tx.paperAccount.update({
-        where: { id: PERSONAL_ACCOUNT_ID },
-        data: { botBalanceThb: new Prisma.Decimal(newBotFree.toFixed(4)) },
-      });
+      if (!isSimulated) {
+        await tx.paperAccount.update({
+          where: { id: PERSONAL_ACCOUNT_ID },
+          data: { botBalanceThb: new Prisma.Decimal(newBotFree.toFixed(4)) },
+        });
+      }
 
       const pos = await tx.position.create({
         data: {
           accountId: PERSONAL_ACCOUNT_ID,
           symbol: PRIMARY_SYMBOL,
           rule: params.rule,
-          isSimulated: Boolean(params.isSimulated),
+          isSimulated,
           side: params.side,
           status: 'OPEN',
           entryPrice: new Prisma.Decimal(entry.toFixed(8)),
@@ -336,27 +382,29 @@ export class TradingService implements OnModuleInit {
         },
       });
 
-      await tx.ledgerEntry.createMany({
-        data: buildBalancedJournalRows(
-          PERSONAL_ACCOUNT_ID,
-          [
-            {
-              wallet: 'BOT_FREE',
-              type: 'MARGIN_LOCK',
-              amountThb: riskThb.neg(),
-              balanceAfter: newBotFree,
-              memo: `เปิดไม้ ${params.rule} ${params.side} @ $${entry.toFixed(2)} (กันความเสี่ยง 1R = ฿${riskThb.toFixed(2)})`,
-            },
-            {
-              wallet: 'BOT_MARGIN',
-              type: 'MARGIN_LOCK',
-              amountThb: riskThb,
-              memo: `ล็อกหลักประกันความเสี่ยง 1R = ฿${riskThb.toFixed(2)}`,
-            },
-          ],
-          pos.id,
-        ),
-      });
+      if (!isSimulated) {
+        await tx.ledgerEntry.createMany({
+          data: buildBalancedJournalRows(
+            PERSONAL_ACCOUNT_ID,
+            [
+              {
+                wallet: 'BOT_FREE',
+                type: 'MARGIN_LOCK',
+                amountThb: riskThb.neg(),
+                balanceAfter: newBotFree,
+                memo: `เปิดไม้ ${params.rule} ${params.side} @ $${entry.toFixed(2)} (กันความเสี่ยง 1R = ฿${riskThb.toFixed(2)})`,
+              },
+              {
+                wallet: 'BOT_MARGIN',
+                type: 'MARGIN_LOCK',
+                amountThb: riskThb,
+                memo: `ล็อกหลักประกันความเสี่ยง 1R = ฿${riskThb.toFixed(2)}`,
+              },
+            ],
+            pos.id,
+          ),
+        });
+      }
 
       // Paired Shadow Random Baseline (50/50 coin-flip with identical SL/TP & Time Exit)
       if (params.rule === 'R1_ROUND50' || params.rule === 'R3_MORNING') {
@@ -369,7 +417,7 @@ export class TradingService implements OnModuleInit {
             sourcePositionId: pos.id,
             symbol: PRIMARY_SYMBOL,
             rule: params.rule,
-            isSimulated: Boolean(params.isSimulated),
+            isSimulated,
             side: shadowSide,
             status: 'OPEN',
             entryPrice: new Prisma.Decimal(entry.toFixed(8)),
@@ -387,7 +435,7 @@ export class TradingService implements OnModuleInit {
         account,
         riskThb: riskThb.toFixed(2),
       };
-    });
+    }, MONEY_TX_OPTIONS);
 
     this.events.emit(BOT_ACTIVITY_EVENT, {
       type: 'POSITION_OPENED',
@@ -397,7 +445,7 @@ export class TradingService implements OnModuleInit {
       entryPrice: created.pos.entryPrice.toString(),
     });
 
-    if (!params.isSimulated && created.account.notifyOnOpen) {
+    if (!isSimulated && created.account.notifyOnOpen) {
       void this.dispatchAlert(created.account, {
         event: 'POSITION_OPENED',
         title: `เปิดไม้ใหม่ · ${params.rule} ${params.side}`,
@@ -420,8 +468,8 @@ export class TradingService implements OnModuleInit {
    */
   async openPosition(dto: OpenPositionDto) {
     const latest = this.market.getLatest();
-    if (!latest) {
-      throw new BadRequestException('กำลังรอราคาทองคำสดจากตลาด — ลองใหม่อีกครั้งใน 2 วินาที');
+    if (!latest || !latest.hasBook) {
+      throw new BadRequestException('กำลังรอราคา Bid/Ask สดจากตลาด — ลองใหม่อีกครั้งใน 2 วินาที');
     }
 
     const entry = new Decimal(dto.side === 'LONG' ? latest.bestAsk : latest.bestBid);
@@ -466,261 +514,323 @@ export class TradingService implements OnModuleInit {
     });
   }
 
+  /**
+   * Closes one position inside a single DB transaction.
+   *
+   * Concurrency: the account row lock (SELECT … FOR UPDATE) serialises every balance mutation,
+   * and the position is re-read with status = 'OPEN' AFTER the lock is taken, so a second
+   * concurrent close of the same position finds nothing and throws NotFound. No external
+   * (Redis) lock is needed — and none is used, so a Redis outage can never block a stop-loss.
+   */
   async closePosition(positionId: string, reason: CloseReason = 'MANUAL', forcedPrice?: string) {
-    const lockToken = await this.redis.acquireCloseLock(positionId, 15);
-    if (!lockToken) {
-      throw new BadRequestException('ไม้นี้กำลังถูกปิดอยู่');
+    const latest = this.market.getLatest();
+    if (!forcedPrice && (!latest || !latest.hasBook)) {
+      throw new BadRequestException('ยังไม่ได้รับราคา Bid/Ask สดสำหรับปิดไม้');
     }
 
-    try {
-      const latest = this.market.getLatest();
-      if (!forcedPrice && !latest) {
-        throw new BadRequestException('ยังไม่ได้รับราคาทองคำสดสำหรับปิดไม้');
+    const result = await this.prisma.$transaction(async (tx) => {
+      // Row-level lock prevents concurrent open/close/transfer lost updates
+      await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
+
+      const pos = await tx.position.findFirst({
+        where: { id: positionId, accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
+      });
+      if (!pos) {
+        throw new NotFoundException('ไม่พบไม้ที่เปิดอยู่');
       }
 
-      const result = await this.prisma.$transaction(async (tx) => {
-        // Row-level lock prevents concurrent open/close/transfer lost updates
-        await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
+      // Exact Bid/Ask exit: closing LONG sells at Bid; closing SHORT buys back at Ask
+      const exitStr =
+        forcedPrice ?? (pos.side === 'LONG' ? latest!.bestBid : latest!.bestAsk);
 
-        const pos = await tx.position.findFirst({
-          where: { id: positionId, accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
+      const account = await tx.paperAccount.findUniqueOrThrow({
+        where: { id: PERSONAL_ACCOUNT_ID },
+      });
+
+      const fx = new Decimal(pos.fxRateAtEntry.toString());
+      const grossPnlUsd = computePositionPnl(
+        pos.side,
+        pos.entryPrice.toString(),
+        exitStr,
+        pos.quantity.toString(),
+      );
+
+      const { mt5CostUsd, spotCostUsd, activeCostUsd } = computeTradeCostsUsd(
+        account.costModel,
+        pos.entryPrice.toString(),
+        exitStr,
+        pos.quantity.toString(),
+      );
+
+      const netPnlUsd = grossPnlUsd.minus(activeCostUsd);
+      const costThb = activeCostUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+      const netPnlThb = netPnlUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+      const grossPnlThb = netPnlThb.plus(costThb);
+
+      const initRiskUsd = new Decimal(pos.initialRiskUsd.toString());
+      const rMultiple = initRiskUsd.gt(0) ? netPnlUsd.div(initRiskUsd) : new Decimal(0);
+      const altMt5R = initRiskUsd.gt(0) ? grossPnlUsd.minus(mt5CostUsd).div(initRiskUsd) : new Decimal(0);
+      const altSpotR = initRiskUsd.gt(0) ? grossPnlUsd.minus(spotCostUsd).div(initRiskUsd) : new Decimal(0);
+
+      const marginThb = new Decimal(pos.marginUsedThb.toString()).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+      const afterRelease = new Decimal(account.botBalanceThb.toString()).plus(marginThb);
+      // True accounting: never silently clamp negative balances; ledger SUM(BOT_FREE) === botBalanceThb
+      let newBotFree = afterRelease.plus(netPnlThb);
+      let newVault = new Decimal(account.vaultBalanceThb.toString());
+      let newHwm = new Decimal(account.botHighWaterMarkThb.toString());
+      let newPeak = new Decimal(account.botPeakEquityThb.toString());
+
+      // Check remaining open positions to compute realized Bot equity
+      const otherOpen = await tx.position.findMany({
+        where: {
+          accountId: PERSONAL_ACCOUNT_ID,
+          status: 'OPEN',
+          isSimulated: false,
+          id: { not: pos.id },
+        },
+        select: { marginUsedThb: true },
+      });
+      const otherMargin = otherOpen.reduce(
+        (acc, p) => acc.plus(p.marginUsedThb.toString()),
+        new Decimal(0),
+      );
+
+      const realizedBotEquityBeforeSkim = newBotFree.plus(otherMargin);
+
+      const closed = await tx.position.update({
+        where: { id: pos.id },
+        data: {
+          status: 'CLOSED',
+          exitPrice: new Prisma.Decimal(exitStr),
+          costUsd: new Prisma.Decimal(activeCostUsd.toFixed(6)),
+          costThb: new Prisma.Decimal(costThb.toFixed(4)),
+          realizedPnlUsd: new Prisma.Decimal(netPnlUsd.toFixed(6)),
+          realizedPnlThb: new Prisma.Decimal(netPnlThb.toFixed(4)),
+          rMultiple: new Prisma.Decimal(rMultiple.toFixed(4)),
+          altMt5RMultiple: new Prisma.Decimal(altMt5R.toFixed(4)),
+          altSpotRMultiple: new Prisma.Decimal(altSpotR.toFixed(4)),
+          costModelAtClose: account.costModel,
+          closeReason: reason,
+          closedAt: new Date(),
+        },
+      });
+
+      if (pos.isSimulated) {
+        // SIM (practice) trades never move real money: no P&L, no skim, no circuit breaker.
+        // SIM positions opened by older versions DID lock margin (a MARGIN_LOCK journal exists):
+        // release exactly that margin so the ledger stays balanced, but never credit the P&L.
+        const legacyLocks = await tx.ledgerEntry.count({
+          where: { positionId: pos.id, type: 'MARGIN_LOCK' },
         });
-        if (!pos) {
-          throw new NotFoundException('ไม่พบไม้ที่เปิดอยู่');
+        let simBotFree = new Decimal(account.botBalanceThb.toString());
+        if (legacyLocks > 0) {
+          simBotFree = simBotFree.plus(marginThb);
+          await tx.ledgerEntry.createMany({
+            data: buildBalancedJournalRows(
+              PERSONAL_ACCOUNT_ID,
+              [
+                {
+                  wallet: 'BOT_MARGIN',
+                  type: 'MARGIN_RELEASE',
+                  amountThb: marginThb.neg(),
+                  memo: 'คืนหลักประกันของไม้ฝึกซ้อม (SIM จากเวอร์ชันเก่า)',
+                },
+                {
+                  wallet: 'BOT_FREE',
+                  type: 'MARGIN_RELEASE',
+                  amountThb: marginThb,
+                  balanceAfter: simBotFree,
+                  memo: 'คืนหลักประกันของไม้ฝึกซ้อม (SIM จากเวอร์ชันเก่า) · ไม่นับกำไร/ขาดทุน',
+                },
+              ],
+              pos.id,
+            ),
+          });
+          await tx.paperAccount.update({
+            where: { id: PERSONAL_ACCOUNT_ID },
+            data: { botBalanceThb: new Prisma.Decimal(simBotFree.toFixed(4)) },
+          });
         }
-
-        // Exact Bid/Ask exit: closing LONG sells at Bid; closing SHORT buys back at Ask
-        const exitStr =
-          forcedPrice ?? (pos.side === 'LONG' ? latest!.bestBid : latest!.bestAsk);
-
-        const account = await tx.paperAccount.findUniqueOrThrow({
-          where: { id: PERSONAL_ACCOUNT_ID },
-        });
-
-        const fx = new Decimal(pos.fxRateAtEntry.toString());
-        const grossPnlUsd = computePositionPnl(
-          pos.side,
-          pos.entryPrice.toString(),
-          exitStr,
-          pos.quantity.toString(),
-        );
-
-        const { mt5CostUsd, spotCostUsd, activeCostUsd } = computeTradeCostsUsd(
-          account.costModel,
-          pos.entryPrice.toString(),
-          exitStr,
-          pos.quantity.toString(),
-        );
-
-        const netPnlUsd = grossPnlUsd.minus(activeCostUsd);
-        const costThb = activeCostUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-        const netPnlThb = netPnlUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-        const grossPnlThb = netPnlThb.plus(costThb);
-
-        const initRiskUsd = new Decimal(pos.initialRiskUsd.toString());
-        const rMultiple = initRiskUsd.gt(0) ? netPnlUsd.div(initRiskUsd) : new Decimal(0);
-        const altMt5R = initRiskUsd.gt(0) ? grossPnlUsd.minus(mt5CostUsd).div(initRiskUsd) : new Decimal(0);
-        const altSpotR = initRiskUsd.gt(0) ? grossPnlUsd.minus(spotCostUsd).div(initRiskUsd) : new Decimal(0);
-
-        const marginThb = new Decimal(pos.marginUsedThb.toString()).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-        const afterRelease = new Decimal(account.botBalanceThb.toString()).plus(marginThb);
-        // True accounting: never silently clamp negative balances; ledger SUM(BOT_FREE) === botBalanceThb
-        let newBotFree = afterRelease.plus(netPnlThb);
-        let newVault = new Decimal(account.vaultBalanceThb.toString());
-        let newHwm = new Decimal(account.botHighWaterMarkThb.toString());
-        let newPeak = new Decimal(account.botPeakEquityThb.toString());
-
-        // Check remaining open positions to compute realized Bot equity
-        const otherOpen = await tx.position.findMany({
-          where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', id: { not: pos.id } },
-          select: { marginUsedThb: true },
-        });
-        const otherMargin = otherOpen.reduce(
-          (acc, p) => acc.plus(p.marginUsedThb.toString()),
-          new Decimal(0),
-        );
-
-        const realizedBotEquityBeforeSkim = newBotFree.plus(otherMargin);
-
-        const closed = await tx.position.update({
-          where: { id: pos.id },
-          data: {
-            status: 'CLOSED',
-            exitPrice: new Prisma.Decimal(exitStr),
-            costUsd: new Prisma.Decimal(activeCostUsd.toFixed(6)),
-            costThb: new Prisma.Decimal(costThb.toFixed(4)),
-            realizedPnlUsd: new Prisma.Decimal(netPnlUsd.toFixed(6)),
-            realizedPnlThb: new Prisma.Decimal(netPnlThb.toFixed(4)),
-            rMultiple: new Prisma.Decimal(rMultiple.toFixed(4)),
-            altMt5RMultiple: new Prisma.Decimal(altMt5R.toFixed(4)),
-            altSpotRMultiple: new Prisma.Decimal(altSpotR.toFixed(4)),
-            costModelAtClose: account.costModel,
-            closeReason: reason,
-            closedAt: new Date(),
-          },
-        });
-
-        // True Double-Entry journal (SUM === 0.0000 across BOT_MARGIN, BOT_FREE, MARKET_PNL, FEES)
-        const closeLegs = buildPositionCloseLegs({
-          marginThb,
-          grossPnlThb,
-          costThb,
-          netPnlThb,
-          botAfterRelease: afterRelease,
-          botFinalFree: newBotFree,
-          releaseMemo: `คืนเงินกันความเสี่ยง (${reason})`,
-          closeMemo: `ปิดไม้ ${pos.rule} ${pos.side} @ $${Number(exitStr).toFixed(2)} (${rMultiple.gte(0) ? '+' : ''}${rMultiple.toFixed(2)}R หลังหักต้นทุน ฿${costThb.toFixed(2)})`,
-        });
-        await tx.ledgerEntry.createMany({
-          data: buildBalancedJournalRows(PERSONAL_ACCOUNT_ID, closeLegs, pos.id),
-        });
-
-        // Evaluate portfolio-level +5% Profit Skim ONLY after trade closes
-        const skim = evaluateProfitSkim(
-          realizedBotEquityBeforeSkim,
-          newHwm,
-          new Decimal(account.skimTriggerPct.toString()),
-          account.skimMode,
-        );
-
-        let skimmedToVault = new Decimal(0);
-        if (skim.triggered) {
-          newHwm = skim.newHighWaterMarkThb;
-          const skimAmt = skim.toVaultThb.toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-          if (skimAmt.gt(0) && newBotFree.gte(skimAmt)) {
-            skimmedToVault = skimAmt;
-            newBotFree = newBotFree.minus(skimmedToVault);
-            newVault = newVault.plus(skimmedToVault);
-
-            await tx.ledgerEntry.createMany({
-              data: buildBalancedJournalRows(
-                PERSONAL_ACCOUNT_ID,
-                [
-                  {
-                    wallet: 'BOT_FREE',
-                    type: 'PROFIT_SKIM',
-                    amountThb: skimmedToVault.neg(),
-                    balanceAfter: newBotFree,
-                    memo: `ตัดกำไรครบ +${account.skimTriggerPct.toString()}% (${account.skimMode}) โอนเข้าตู้เซฟ ฿${skimmedToVault.toFixed(2)}`,
-                  },
-                  {
-                    wallet: 'VAULT',
-                    type: 'PROFIT_SKIM',
-                    amountThb: skimmedToVault,
-                    balanceAfter: newVault,
-                    memo: `รับกำไรจากบอท (${account.skimMode}) เข้าตู้เซฟปลอดภัย`,
-                  },
-                ],
-                pos.id,
-              ),
-            });
-          }
-        }
-
-        // Update Peak Equity cleanly (adjust for skimmed profit so skimming never looks like drawdown!)
-        const realizedBotEquityAfterSkim = newBotFree.plus(otherMargin);
-        if (skimmedToVault.gt(0)) {
-          newPeak = Decimal.max(realizedBotEquityAfterSkim, newPeak.minus(skimmedToVault));
-        } else if (realizedBotEquityAfterSkim.gt(newPeak)) {
-          newPeak = realizedBotEquityAfterSkim;
-        }
-
-        // Check Circuit Breaker (-maxDrawdownPct)
-        let tripped = account.circuitBreakerTripped;
-        let newlyTripped = false;
-        let tripReason = account.circuitBreakerReason;
-        let botEnabled = account.botEnabled;
-        const maxDd = new Decimal(account.maxDrawdownPct.toString());
-        if (newPeak.gt(0)) {
-          const ddPct = newPeak.minus(realizedBotEquityAfterSkim).div(newPeak).mul(100);
-          if (ddPct.gte(maxDd) && !tripped) {
-            tripped = true;
-            newlyTripped = true;
-            botEnabled = false;
-            tripReason = `หยุดอัตโนมัติ: พอร์ตบอทขาดทุนสะสม ${ddPct.toFixed(2)}% เกินเพดาน ${maxDd.toFixed(1)}% (เงินตู้เซฟ ฿${newVault.toFixed(2)} ปลอดภัย)`;
-          }
-        }
-
-        await tx.paperAccount.update({
-          where: { id: PERSONAL_ACCOUNT_ID },
-          data: {
-            vaultBalanceThb: new Prisma.Decimal(newVault.toFixed(4)),
-            botBalanceThb: new Prisma.Decimal(newBotFree.toFixed(4)),
-            botHighWaterMarkThb: new Prisma.Decimal(newHwm.toFixed(4)),
-            botPeakEquityThb: new Prisma.Decimal(newPeak.toFixed(4)),
-            circuitBreakerTripped: tripped,
-            circuitBreakerReason: tripReason,
-            botEnabled,
-          },
-        });
-
         return {
           closed,
           exitStr,
           account,
           pnlThb: netPnlThb.toFixed(2),
           rMultiple: rMultiple.toFixed(2),
-          skimmedToVaultThb: skimmedToVault.toFixed(2),
-          vaultAfterThb: newVault.toFixed(2),
-          botAfterThb: realizedBotEquityAfterSkim.toFixed(2),
-          circuitBreakerTripped: tripped,
-          newlyTripped,
-          tripReason,
+          skimmedToVaultThb: '0.00',
+          vaultAfterThb: new Decimal(account.vaultBalanceThb.toString()).toFixed(2),
+          botAfterThb: simBotFree.plus(otherMargin).toFixed(2),
+          circuitBreakerTripped: account.circuitBreakerTripped,
+          newlyTripped: false,
+          tripReason: account.circuitBreakerReason,
         };
+      }
+
+      // True Double-Entry journal (SUM === 0.0000 across BOT_MARGIN, BOT_FREE, MARKET_PNL, FEES)
+      const closeLegs = buildPositionCloseLegs({
+        marginThb,
+        grossPnlThb,
+        costThb,
+        netPnlThb,
+        botAfterRelease: afterRelease,
+        botFinalFree: newBotFree,
+        releaseMemo: `คืนเงินกันความเสี่ยง (${reason})`,
+        closeMemo: `ปิดไม้ ${pos.rule} ${pos.side} @ $${Number(exitStr).toFixed(2)} (${rMultiple.gte(0) ? '+' : ''}${rMultiple.toFixed(2)}R หลังหักต้นทุน ฿${costThb.toFixed(2)})`,
+      });
+      await tx.ledgerEntry.createMany({
+        data: buildBalancedJournalRows(PERSONAL_ACCOUNT_ID, closeLegs, pos.id),
       });
 
-      this.events.emit(POSITION_CLOSED_EVENT, {
-        positionId: result.closed.id,
-        rule: result.closed.rule,
-        side: result.closed.side,
-        entryPrice: result.closed.entryPrice.toString(),
-        exitPrice: result.exitStr,
-        realizedPnlThb: result.pnlThb,
-        rMultiple: result.rMultiple,
-        skimmedToVaultThb: result.skimmedToVaultThb,
-        closeReason: reason,
-      });
+      // Evaluate portfolio-level +5% Profit Skim ONLY after trade closes
+      const skim = evaluateProfitSkim(
+        realizedBotEquityBeforeSkim,
+        newHwm,
+        new Decimal(account.skimTriggerPct.toString()),
+        account.skimMode,
+      );
 
-      if (reason !== 'MANUAL' && result.account.notifyOnClose) {
-        const rNum = Number(result.rMultiple);
-        const fields = [
-          { name: 'ราคาเข้า → ออก', value: `$${Number(result.closed.entryPrice).toFixed(2)} → $${Number(result.exitStr).toFixed(2)}` },
-          { name: 'ผลลัพธ์', value: `${rNum >= 0 ? '+' : ''}${result.rMultiple}R (${Number(result.pnlThb) >= 0 ? '+' : ''}฿${result.pnlThb})` },
-          { name: 'ตู้เซฟ / พอร์ตบอท', value: `฿${result.vaultAfterThb} / ฿${result.botAfterThb}` },
-        ];
-        if (Number(result.skimmedToVaultThb) > 0) {
-          fields.push({ name: 'ตัดกำไรเข้าตู้เซฟอัตโนมัติ', value: `+฿${result.skimmedToVaultThb}` });
+      let skimmedToVault = new Decimal(0);
+      if (skim.triggered) {
+        const skimAmt = skim.toVaultThb.toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+        if (skimAmt.isZero()) {
+          // COMPOUND mode: nothing moves to the vault, the high-water mark simply advances
+          newHwm = skim.newHighWaterMarkThb;
+        } else if (newBotFree.gte(skimAmt)) {
+          // Advance the high-water mark ONLY when the skim really happens. If free cash is short
+          // (margin locked in other trades) the target stays put and is re-evaluated next close.
+          newHwm = skim.newHighWaterMarkThb;
+          skimmedToVault = skimAmt;
+          newBotFree = newBotFree.minus(skimmedToVault);
+          newVault = newVault.plus(skimmedToVault);
+
+          await tx.ledgerEntry.createMany({
+            data: buildBalancedJournalRows(
+              PERSONAL_ACCOUNT_ID,
+              [
+                {
+                  wallet: 'BOT_FREE',
+                  type: 'PROFIT_SKIM',
+                  amountThb: skimmedToVault.neg(),
+                  balanceAfter: newBotFree,
+                  memo: `ตัดกำไรครบ +${account.skimTriggerPct.toString()}% (${account.skimMode}) โอนเข้าตู้เซฟ ฿${skimmedToVault.toFixed(2)}`,
+                },
+                {
+                  wallet: 'VAULT',
+                  type: 'PROFIT_SKIM',
+                  amountThb: skimmedToVault,
+                  balanceAfter: newVault,
+                  memo: `รับกำไรจากบอท (${account.skimMode}) เข้าตู้เซฟปลอดภัย`,
+                },
+              ],
+              pos.id,
+            ),
+          });
         }
-        void this.dispatchAlert(result.account, {
-          event: 'POSITION_CLOSED',
-          title: `ปิดไม้ ${result.closed.rule} ${result.closed.side} (${reason})`,
-          description: result.closed.setupTag,
-          color: rNum >= 0 ? 'good' : 'bad',
-          fields,
-        });
       }
 
-      if (result.newlyTripped && result.account.notifyOnCircuitBreaker) {
-        void this.dispatchAlert(result.account, {
-          event: 'CIRCUIT_BREAKER',
-          title: 'Circuit Breaker ทำงาน — หยุดบอทอัตโนมัติ',
-          description: result.tripReason ?? 'พอร์ตบอทขาดทุนสะสมเกินเพดานที่กำหนด',
-          color: 'bad',
-          fields: [
-            { name: 'ตู้เซฟ (ปลอดภัย 100%)', value: `฿${result.vaultAfterThb}` },
-            { name: 'พอร์ตบอทคงเหลือ', value: `฿${result.botAfterThb}` },
-          ],
-        });
+      // Update Peak Equity cleanly (adjust for skimmed profit so skimming never looks like drawdown!)
+      const realizedBotEquityAfterSkim = newBotFree.plus(otherMargin);
+      if (skimmedToVault.gt(0)) {
+        newPeak = Decimal.max(realizedBotEquityAfterSkim, newPeak.minus(skimmedToVault));
+      } else if (realizedBotEquityAfterSkim.gt(newPeak)) {
+        newPeak = realizedBotEquityAfterSkim;
       }
 
-      return result.closed;
-    } finally {
-      await this.redis.releaseCloseLock(positionId, lockToken);
+      // Check Circuit Breaker (-maxDrawdownPct)
+      let tripped = account.circuitBreakerTripped;
+      let newlyTripped = false;
+      let tripReason = account.circuitBreakerReason;
+      let botEnabled = account.botEnabled;
+      const maxDd = new Decimal(account.maxDrawdownPct.toString());
+      if (newPeak.gt(0)) {
+        const ddPct = newPeak.minus(realizedBotEquityAfterSkim).div(newPeak).mul(100);
+        if (ddPct.gte(maxDd) && !tripped) {
+          tripped = true;
+          newlyTripped = true;
+          botEnabled = false;
+          tripReason = `หยุดอัตโนมัติ: พอร์ตบอทขาดทุนสะสม ${ddPct.toFixed(2)}% เกินเพดาน ${maxDd.toFixed(1)}% (เงินตู้เซฟ ฿${newVault.toFixed(2)} ปลอดภัย)`;
+        }
+      }
+
+      await tx.paperAccount.update({
+        where: { id: PERSONAL_ACCOUNT_ID },
+        data: {
+          vaultBalanceThb: new Prisma.Decimal(newVault.toFixed(4)),
+          botBalanceThb: new Prisma.Decimal(newBotFree.toFixed(4)),
+          botHighWaterMarkThb: new Prisma.Decimal(newHwm.toFixed(4)),
+          botPeakEquityThb: new Prisma.Decimal(newPeak.toFixed(4)),
+          circuitBreakerTripped: tripped,
+          circuitBreakerReason: tripReason,
+          botEnabled,
+        },
+      });
+
+      return {
+        closed,
+        exitStr,
+        account,
+        pnlThb: netPnlThb.toFixed(2),
+        rMultiple: rMultiple.toFixed(2),
+        skimmedToVaultThb: skimmedToVault.toFixed(2),
+        vaultAfterThb: newVault.toFixed(2),
+        botAfterThb: realizedBotEquityAfterSkim.toFixed(2),
+        circuitBreakerTripped: tripped,
+        newlyTripped,
+        tripReason,
+      };
+    }, MONEY_TX_OPTIONS);
+
+    this.events.emit(POSITION_CLOSED_EVENT, {
+      positionId: result.closed.id,
+      rule: result.closed.rule,
+      side: result.closed.side,
+      entryPrice: result.closed.entryPrice.toString(),
+      exitPrice: result.exitStr,
+      realizedPnlThb: result.pnlThb,
+      rMultiple: result.rMultiple,
+      skimmedToVaultThb: result.skimmedToVaultThb,
+      closeReason: reason,
+      isSimulated: result.closed.isSimulated,
+    });
+
+    if (!result.closed.isSimulated && reason !== 'MANUAL' && result.account.notifyOnClose) {
+      const rNum = Number(result.rMultiple);
+      const fields = [
+        { name: 'ราคาเข้า → ออก', value: `$${Number(result.closed.entryPrice).toFixed(2)} → $${Number(result.exitStr).toFixed(2)}` },
+        { name: 'ผลลัพธ์', value: `${rNum >= 0 ? '+' : ''}${result.rMultiple}R (${Number(result.pnlThb) >= 0 ? '+' : ''}฿${result.pnlThb})` },
+        { name: 'ตู้เซฟ / พอร์ตบอท', value: `฿${result.vaultAfterThb} / ฿${result.botAfterThb}` },
+      ];
+      if (Number(result.skimmedToVaultThb) > 0) {
+        fields.push({ name: 'ตัดกำไรเข้าตู้เซฟอัตโนมัติ', value: `+฿${result.skimmedToVaultThb}` });
+      }
+      void this.dispatchAlert(result.account, {
+        event: 'POSITION_CLOSED',
+        title: `ปิดไม้ ${result.closed.rule} ${result.closed.side} (${reason})`,
+        description: result.closed.setupTag,
+        color: rNum >= 0 ? 'good' : 'bad',
+        fields,
+      });
     }
+
+    if (result.newlyTripped && result.account.notifyOnCircuitBreaker) {
+      void this.dispatchAlert(result.account, {
+        event: 'CIRCUIT_BREAKER',
+        title: 'Circuit Breaker ทำงาน — หยุดบอทอัตโนมัติ',
+        description: result.tripReason ?? 'พอร์ตบอทขาดทุนสะสมเกินเพดานที่กำหนด',
+        color: 'bad',
+        fields: [
+          { name: 'ตู้เซฟ (ปลอดภัย 100%)', value: `฿${result.vaultAfterThb}` },
+          { name: 'พอร์ตบอทคงเหลือ', value: `฿${result.botAfterThb}` },
+        ],
+      });
+    }
+
+    return result.closed;
   }
 
   /**
-   * Simulates an instant outcome (TP / SL / 90% Breakeven) on an open paper position for demo/learning.
+   * Forces an instant outcome (TP / SL / 90% Breakeven) on an open SIM (practice) position.
+   * Refused on live positions: forcing an outcome there would fabricate forward-test results.
    */
   async simulatePositionOutcome(
     positionId: string,
@@ -730,12 +840,18 @@ export class TradingService implements OnModuleInit {
       where: { id: positionId, accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
     });
     if (!pos) throw new NotFoundException('ไม่พบไม้ที่เปิดอยู่');
+    if (!pos.isSimulated) {
+      throw new BadRequestException(
+        'จำลองผลได้เฉพาะไม้ฝึกซ้อม (SIM) — ไม้จริงต้องปิดตามราคาตลาดเท่านั้น',
+      );
+    }
 
     if (outcome === 'BREAKEVEN_90') {
-      const updated = await this.prisma.position.update({
-        where: { id: pos.id },
+      await this.prisma.position.updateMany({
+        where: { id: pos.id, status: 'OPEN', breakevenMoved: false },
         data: { stopLoss: pos.entryPrice, breakevenMoved: true },
       });
+      const updated = await this.prisma.position.findUniqueOrThrow({ where: { id: pos.id } });
       this.events.emit(BOT_ACTIVITY_EVENT, {
         type: 'BREAKEVEN_MOVED',
         positionId: pos.id,
@@ -790,8 +906,9 @@ export class TradingService implements OnModuleInit {
       '1',
     );
     const rVal = slDist.gt(0) ? diff.minus(activeCostUsd).div(slDist) : new Decimal(0);
-    await this.prisma.shadowTrade.update({
-      where: { id: shadow.id },
+    // Close only if still OPEN, so a concurrent tick evaluation cannot overwrite the result
+    await this.prisma.shadowTrade.updateMany({
+      where: { id: shadow.id, status: 'OPEN' },
       data: {
         status: 'CLOSED',
         exitPrice: new Prisma.Decimal(exitPrice),
@@ -810,6 +927,8 @@ export class TradingService implements OnModuleInit {
    */
   @OnEvent(GOLD_TICK_EVENT)
   async evaluateOpenPositions(tick: GoldTick): Promise<void> {
+    // No executable quote yet (or the feed just reconnected): never trigger or fill on last price
+    if (!tick.hasBook) return;
     if (this.evaluating) return;
     this.evaluating = true;
 
@@ -825,8 +944,7 @@ export class TradingService implements OnModuleInit {
       const now = Date.now();
       for (const pos of open) {
         // Exact execution side: closing LONG sells at Bid; closing SHORT buys back at Ask
-        const exitPrice =
-          pos.side === 'LONG' ? tick.bestBid || tick.price : tick.bestAsk || tick.price;
+        const exitPrice = pos.side === 'LONG' ? tick.bestBid : tick.bestAsk;
 
         // 1. Check 90%-to-TP Breakeven for R1 only (on executable Bid/Ask)
         if (
@@ -840,10 +958,13 @@ export class TradingService implements OnModuleInit {
             pos.takeProfit.toString(),
           )
         ) {
-          await this.prisma.position.update({
-            where: { id: pos.id },
+          // Conditional update: a concurrent close (or a second evaluator) makes this a no-op,
+          // and only the caller that actually moved the stop sends the notification.
+          const moved = await this.prisma.position.updateMany({
+            where: { id: pos.id, status: 'OPEN', breakevenMoved: false },
             data: { stopLoss: pos.entryPrice, breakevenMoved: true },
           });
+          if (moved.count === 0) continue;
           pos.stopLoss = pos.entryPrice;
           pos.breakevenMoved = true;
           this.logger.log(`Moved SL to breakeven (90% TP) for ${pos.rule} ${pos.id}`);
@@ -877,7 +998,7 @@ export class TradingService implements OnModuleInit {
           try {
             await this.closePosition(pos.id, 'TIME_EXIT', exitPrice);
           } catch (err) {
-            this.logger.debug(`Skipped time-exit for ${pos.id}: ${(err as Error).message}`);
+            this.logAutoExitFailure(pos.id, 'TIME_EXIT', err);
           }
           continue;
         }
@@ -897,7 +1018,7 @@ export class TradingService implements OnModuleInit {
         try {
           await this.closePosition(pos.id, effectiveReason, exitPrice);
         } catch (err) {
-          this.logger.debug(`Skipped auto-close for ${pos.id}: ${(err as Error).message}`);
+          this.logAutoExitFailure(pos.id, effectiveReason, err);
         }
       }
 
@@ -908,8 +1029,7 @@ export class TradingService implements OnModuleInit {
       if (openShadows.length > 0) {
         const account = await this.ensureAccount();
         for (const sh of openShadows) {
-          const shExitPrice =
-            sh.side === 'LONG' ? tick.bestBid || tick.price : tick.bestAsk || tick.price;
+          const shExitPrice = sh.side === 'LONG' ? tick.bestBid : tick.bestAsk;
 
           if (
             sh.rule === 'R1_ROUND50' &&
@@ -921,8 +1041,8 @@ export class TradingService implements OnModuleInit {
               sh.takeProfit.toString(),
             )
           ) {
-            await this.prisma.shadowTrade.update({
-              where: { id: sh.id },
+            await this.prisma.shadowTrade.updateMany({
+              where: { id: sh.id, status: 'OPEN', breakevenMoved: false },
               data: { stopLoss: sh.entryPrice, breakevenMoved: true },
             });
             sh.stopLoss = sh.entryPrice;
@@ -960,8 +1080,8 @@ export class TradingService implements OnModuleInit {
             '1',
           );
           const rVal = slDist.gt(0) ? diff.minus(activeCostUsd).div(slDist) : new Decimal(0);
-          await this.prisma.shadowTrade.update({
-            where: { id: sh.id },
+          await this.prisma.shadowTrade.updateMany({
+            where: { id: sh.id, status: 'OPEN' },
             data: {
               status: 'CLOSED',
               exitPrice: new Prisma.Decimal(exitStr),
@@ -977,19 +1097,65 @@ export class TradingService implements OnModuleInit {
     }
   }
 
-  async updateBotConfig(dto: UpdateBotConfigDto) {
-    const current = await this.ensureAccount();
-    const data: Prisma.PaperAccountUpdateInput = {};
+  /**
+   * A position that another caller already closed is expected under concurrency (NotFound) and is
+   * benign. Any other failure means a risk exit did NOT execute, so it must be loud.
+   */
+  private logAutoExitFailure(positionId: string, reason: CloseReason, err: unknown): void {
+    if (err instanceof NotFoundException) {
+      this.logger.debug(`Auto-exit ${reason} for ${positionId} skipped: already closed`);
+      return;
+    }
+    this.logger.error(
+      `AUTO-EXIT FAILED (${reason}) for position ${positionId}: ${(err as Error)?.message ?? err}`,
+      (err as Error)?.stack,
+    );
+    this.events.emit(BOT_ACTIVITY_EVENT, {
+      type: 'EXIT_FAILED',
+      positionId,
+      reason,
+      message: (err as Error)?.message ?? String(err),
+    });
+  }
 
-    if (dto.botEnabled !== undefined) {
-      data.botEnabled = dto.botEnabled;
-      // Re-enabling bot manually acknowledges and clears circuit breaker
+  async updateBotConfig(dto: UpdateBotConfigDto) {
+    await this.ensureAccount();
+    // Same row lock as every money transaction: a concurrent close cannot interleave with the
+    // read of circuit-breaker / peak state below and have its write silently overwritten.
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
+      const current = await tx.paperAccount.findUniqueOrThrow({
+        where: { id: PERSONAL_ACCOUNT_ID },
+      });
+      const data = this.buildConfigUpdate(dto);
+
+      // Re-enabling the bot manually acknowledges and clears the circuit breaker. The new peak is
+      // the REALIZED bot equity (free cash + margin still locked in live trades), not free cash
+      // alone — otherwise open margin would look like an instant drawdown.
       if (dto.botEnabled && current.circuitBreakerTripped) {
+        const liveOpen = await tx.position.findMany({
+          where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
+          select: { marginUsedThb: true },
+        });
+        const lockedMargin = liveOpen.reduce(
+          (acc, p) => acc.plus(p.marginUsedThb.toString()),
+          new Decimal(0),
+        );
         data.circuitBreakerTripped = false;
         data.circuitBreakerReason = null;
-        data.botPeakEquityThb = current.botBalanceThb;
+        data.botPeakEquityThb = new Prisma.Decimal(
+          new Decimal(current.botBalanceThb.toString()).plus(lockedMargin).toFixed(4),
+        );
       }
-    }
+
+      await tx.paperAccount.update({ where: { id: PERSONAL_ACCOUNT_ID }, data });
+    }, MONEY_TX_OPTIONS);
+    return this.getAccountState();
+  }
+
+  private buildConfigUpdate(dto: UpdateBotConfigDto): Prisma.PaperAccountUpdateInput {
+    const data: Prisma.PaperAccountUpdateInput = {};
+    if (dto.botEnabled !== undefined) data.botEnabled = dto.botEnabled;
     if (dto.r1Enabled !== undefined) data.r1Enabled = dto.r1Enabled;
     if (dto.r3Enabled !== undefined) data.r3Enabled = dto.r3Enabled;
     if (dto.r3MacroGuard !== undefined) data.r3MacroGuard = dto.r3MacroGuard;
@@ -1020,12 +1186,7 @@ export class TradingService implements OnModuleInit {
       data.notifyOnCircuitBreaker = dto.notifyOnCircuitBreaker;
     }
     if (dto.notifyDailySummary !== undefined) data.notifyDailySummary = dto.notifyDailySummary;
-
-    await this.prisma.paperAccount.update({
-      where: { id: PERSONAL_ACCOUNT_ID },
-      data,
-    });
-    return this.getAccountState();
+    return data;
   }
 
   async transferWallet(dto: TransferWalletDto) {
@@ -1111,7 +1272,7 @@ export class TradingService implements OnModuleInit {
           ]),
         });
       }
-    });
+    }, MONEY_TX_OPTIONS);
 
     return this.getAccountState();
   }
@@ -1177,7 +1338,7 @@ export class TradingService implements OnModuleInit {
       await tx.ledgerEntry.createMany({
         data: buildBalancedJournalRows(PERSONAL_ACCOUNT_ID, legs),
       });
-    });
+    }, MONEY_TX_OPTIONS);
 
     return this.getAccountState();
   }
@@ -1558,7 +1719,7 @@ export class TradingService implements OnModuleInit {
       await tx.ledgerEntry.createMany({
         data: buildBalancedJournalRows(PERSONAL_ACCOUNT_ID, resetLegs),
       });
-    });
+    }, MONEY_TX_OPTIONS);
 
     return this.getAccountState();
   }
@@ -1584,10 +1745,11 @@ export class TradingService implements OnModuleInit {
     const timer = setTimeout(() => controller.abort(), 7000);
     try {
       if (account.notifyChannel === 'LINE_BRIDGE') {
-        const url = account.notifyWebhookUrl?.trim() || DEFAULT_LINE_BRIDGE_URL;
+        const url = resolveLineBridgeUrl();
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (account.notifyApiKey?.trim()) {
-          headers['X-Notify-Key'] = account.notifyApiKey.trim();
+        const notifyKey = resolveNotifyApiKey(account.notifyApiKey);
+        if (notifyKey) {
+          headers['X-Notify-Key'] = notifyKey;
         }
         const res = await fetch(url, {
           method: 'POST',

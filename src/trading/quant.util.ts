@@ -4,6 +4,8 @@ import { CandleBar, computeSMA } from '../market/indicators';
 
 export const MT5_RAW_SPREAD_USD_PER_OZ = new Decimal('0.25');
 export const BINANCE_SPOT_ROUNDTRIP_RATE = new Decimal('0.002'); // 0.10% entry + 0.10% exit
+/** R1 never holds more than this many positions at once (live bot and historical replay). */
+export const MAX_CONCURRENT_R1 = 2;
 
 export interface R1Levels {
   anchorPrice: number;

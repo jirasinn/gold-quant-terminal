@@ -1,24 +1,26 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { randomUUID } from 'crypto';
 import Redis from 'ioredis';
 
-const CLOSE_LOCK_PREFIX = 'gt:pos:close:';
-const RELEASE_LOCK_LUA = `
-if redis.call("get", KEYS[1]) == ARGV[1] then
-  return redis.call("del", KEYS[1])
-else
-  return 0
-end
-`;
-
+/**
+ * Redis is used only for coordination state that is safe to lose or rebuild:
+ *  - one-time claims (daily-summary dedupe / retry back-off)
+ *  - the bot's per-day R1/R3 state (which levels/slots were already used today)
+ *
+ * It is NOT on the money path: balances and position closes are protected by PostgreSQL row
+ * locks, so a Redis outage can never block a stop-loss or corrupt a balance.
+ *
+ * The client reconnects on its own (ioredis retryStrategy). While it is not `ready`, commands are
+ * rejected immediately (no offline queue) and each method applies its documented fallback.
+ */
 @Injectable()
 export class RedisService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(RedisService.name);
   private client: Redis | null = null;
+  /** STRICT_REDIS_LOCKS=true: one-time claims fail closed (return false) while Redis is down. */
   private readonly strictLocks: boolean;
-  private readonly memoryLocks = new Map<string, { token: string; expiresAt: number }>();
   private readonly memoryStore = new Map<string, { value: string; expiresAt: number }>();
+  private warnedFallback = false;
 
   constructor(private readonly config: ConfigService) {
     this.strictLocks = this.config.get<string>('STRICT_REDIS_LOCKS', 'false') === 'true';
@@ -27,97 +29,63 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   async onModuleInit(): Promise<void> {
     const url = this.config.get<string>('REDIS_URL');
     if (!url) {
-      this.logger.warn('REDIS_URL not set — using single-node in-memory locks');
+      this.logger.warn('REDIS_URL not set — coordination state is in-memory (single process only)');
       return;
     }
 
-    const redis = new Redis(url, {
-      maxRetriesPerRequest: 2,
+    const client = new Redis(url, {
       connectTimeout: 3000,
-      lazyConnect: true,
+      maxRetriesPerRequest: 1,
+      enableOfflineQueue: false,
+      // Keep retrying forever with a capped back-off; a Redis restart heals without an app restart
+      retryStrategy: (attempt) => Math.min(attempt * 500, 5000),
     });
+    client.on('ready', () => {
+      this.warnedFallback = false;
+      this.logger.log('Redis ready');
+    });
+    client.on('end', () => this.logger.warn('Redis connection ended'));
+    client.on('error', (err) => this.logger.debug(`Redis error: ${err.message}`));
+    this.client = client;
 
-    try {
-      await redis.connect();
-      await redis.ping();
-      this.client = redis;
-      this.logger.log('Connected to Redis');
-    } catch (err) {
+    const ready = await this.waitUntilReady(3000);
+    if (!ready) {
       this.logger.warn(
-        `Redis unavailable (${(err as Error).message}) — ${this.strictLocks ? 'FAIL-CLOSED mode active' : 'single-node in-memory fallback'}`,
+        `Redis not reachable yet — will keep reconnecting (${this.strictLocks ? 'one-time claims fail closed' : 'in-memory fallback'} meanwhile)`,
       );
-      redis.disconnect();
     }
   }
 
   async onModuleDestroy(): Promise<void> {
-    if (this.client) {
+    if (!this.client) return;
+    try {
       await this.client.quit();
+    } catch {
+      this.client.disconnect();
     }
   }
 
-  /**
-   * Acquires a tokenized position close lock (SET key token EX ttl NX).
-   * Returns an ownership token that MUST be passed to releaseCloseLock() in finally.
-   * When STRICT_REDIS_LOCKS=true and Redis is unreachable, fails closed (returns null).
-   */
-  async acquireCloseLock(positionId: string, ttlSeconds = 15): Promise<string | null> {
-    const key = `${CLOSE_LOCK_PREFIX}${positionId}`;
-    const token = randomUUID();
+  /** True when commands can be sent to Redis right now. */
+  isReady(): boolean {
+    return this.client?.status === 'ready';
+  }
 
-    if (this.client) {
-      try {
-        const res = await this.client.set(key, token, 'EX', ttlSeconds, 'NX');
-        return res === 'OK' ? token : null;
-      } catch (err) {
-        if (this.strictLocks) {
-          this.logger.error(`Redis lock failed in strict mode: ${(err as Error).message}`);
-          return null;
-        }
-      }
-    } else if (this.strictLocks) {
-      return null;
-    }
-
-    const now = Date.now();
-    const existing = this.memoryLocks.get(key);
-    if (existing && existing.expiresAt > now) return null;
-    this.memoryLocks.set(key, { token, expiresAt: now + ttlSeconds * 1000 });
-    return token;
+  getMode(): 'redis' | 'memory' {
+    return this.isReady() ? 'redis' : 'memory';
   }
 
   /**
-   * Releases a position close lock ONLY if the stored token matches (atomic Lua compare-and-del).
-   * Returns true if this caller owned and deleted the lock, false otherwise.
-   */
-  async releaseCloseLock(positionId: string, token: string): Promise<boolean> {
-    const key = `${CLOSE_LOCK_PREFIX}${positionId}`;
-    if (this.client) {
-      try {
-        const res = await this.client.eval(RELEASE_LOCK_LUA, 1, key, token);
-        return Number(res) === 1;
-      } catch {
-        // Fallback cleanup below if transient error
-      }
-    }
-    const existing = this.memoryLocks.get(key);
-    if (existing && existing.token === token) {
-      this.memoryLocks.delete(key);
-      return true;
-    }
-    return false;
-  }
-
-  /**
-   * Atomic one-time idempotency claim (SET key 1 EX ttl NX) — e.g. daily summary dedupe.
+   * Atomic one-time claim (SET key 1 EX ttl NX). Returns true for exactly one caller per TTL.
+   * Redis down: strict mode → false (fail closed); otherwise an in-process claim.
    */
   async acquireOnceKey(key: string, ttlSeconds = 129_600): Promise<boolean> {
-    if (this.client) {
+    if (this.isReady()) {
       try {
-        const res = await this.client.set(key, '1', 'EX', ttlSeconds, 'NX');
+        const res = await this.client!.set(key, '1', 'EX', ttlSeconds, 'NX');
         return res === 'OK';
-      } catch {
+      } catch (err) {
         if (this.strictLocks) return false;
+        this.noteFallback(err);
       }
     } else if (this.strictLocks) {
       return false;
@@ -130,29 +98,37 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     return true;
   }
 
-  async releaseKey(key: string): Promise<void> {
-    if (this.client) {
+  /** Whether a key is currently set (Redis, or the in-memory fallback when Redis is down). */
+  async hasKey(key: string): Promise<boolean> {
+    if (this.isReady()) {
       try {
-        await this.client.del(key);
-        return;
-      } catch {
-        // Ignore
+        return (await this.client!.exists(key)) === 1;
+      } catch (err) {
+        this.noteFallback(err);
       }
     }
-    this.memoryStore.delete(key);
+    const item = this.memoryStore.get(key);
+    return Boolean(item && item.expiresAt > Date.now());
   }
 
-  getMode(): 'redis' | 'memory' {
-    return this.client ? 'redis' : 'memory';
+  async releaseKey(key: string): Promise<void> {
+    this.memoryStore.delete(key);
+    if (!this.isReady()) return;
+    try {
+      await this.client!.del(key);
+    } catch {
+      // Best effort: the key also carries a TTL
+    }
   }
 
   async getJson<T>(key: string): Promise<T | null> {
-    if (this.client) {
+    if (this.isReady()) {
       try {
-        const raw = await this.client.get(key);
-        return raw ? (JSON.parse(raw) as T) : null;
-      } catch {
-        // Fallback to memory store
+        const raw = await this.client!.get(key);
+        if (raw) return JSON.parse(raw) as T;
+        // Not in Redis (e.g. it restarted empty): fall through to this process's mirror
+      } catch (err) {
+        this.noteFallback(err);
       }
     }
     const item = this.memoryStore.get(key);
@@ -167,19 +143,50 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Stores JSON with a TTL. When Redis is down the value is kept in memory only, which does NOT
+   * survive a process restart — this is logged once per outage so it is never silent.
+   */
   async setJson(key: string, value: unknown, ttlSeconds = 129_600): Promise<void> {
     const serialized = JSON.stringify(value);
-    if (this.client) {
+    const expiresAt = Date.now() + ttlSeconds * 1000;
+    // Always mirror in memory so a later Redis blip still reads the latest value in this process
+    this.memoryStore.set(key, { value: serialized, expiresAt });
+    if (this.isReady()) {
       try {
-        await this.client.set(key, serialized, 'EX', ttlSeconds);
+        await this.client!.set(key, serialized, 'EX', ttlSeconds);
         return;
-      } catch {
-        // Fallback to memory store
+      } catch (err) {
+        this.noteFallback(err);
+        return;
       }
     }
-    this.memoryStore.set(key, {
-      value: serialized,
-      expiresAt: Date.now() + ttlSeconds * 1000,
+    this.noteFallback(null);
+  }
+
+  private noteFallback(err: unknown): void {
+    if (this.warnedFallback) return;
+    this.warnedFallback = true;
+    const reason = err instanceof Error ? err.message : 'not connected';
+    this.logger.warn(
+      `Redis unavailable (${reason}) — using in-memory state; bot day-state will not survive a restart until Redis is back`,
+    );
+  }
+
+  private waitUntilReady(timeoutMs: number): Promise<boolean> {
+    const client = this.client;
+    if (!client) return Promise.resolve(false);
+    if (client.status === 'ready') return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        client.off('ready', onReady);
+        resolve(false);
+      }, timeoutMs);
+      const onReady = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      client.once('ready', onReady);
     });
   }
 }

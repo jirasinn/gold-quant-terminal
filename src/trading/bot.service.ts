@@ -20,6 +20,7 @@ import {
   computeR1Levels,
   computeR3Evaluation,
   D1MacroState,
+  MAX_CONCURRENT_R1,
   R1Levels,
   R3Evaluation,
 } from './quant.util';
@@ -47,6 +48,8 @@ interface PersistedDailyBotState {
 const DAILY_STATE_KEY_PREFIX = 'gt:bot:daily:';
 const MT5_REFERENCE_MAX_SPREAD_USD = 0.6;
 const PAXG_FEED_ABNORMAL_SPREAD_USD = 2.5;
+export const MAX_CONCURRENT_LIVE_R1 = MAX_CONCURRENT_R1;
+const DAILY_SUMMARY_RETRY_BACKOFF_SEC = 300;
 
 @Injectable()
 export class BotService implements OnModuleInit, OnModuleDestroy {
@@ -239,24 +242,43 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    // 4. Daily Summary Webhook at 20:05 UTC (03:05 BKK, right after all R1/R3 trades auto-close)
+    // 4. Daily Summary at 20:05 UTC (03:05 BKK, right after all R1/R3 trades auto-close)
     if (clock.isWeekdayUtc && utcHour === 20 && now.getUTCMinutes() >= 5) {
-      const summaryKey = `gt:bot:daily-summary:${clock.utcDayKey}`;
-      const acquired = await this.redis.acquireOnceKey(summaryKey, 129_600);
-      if (acquired) {
-        const res = await this.trading.sendDailySummary(false);
-        if (res.sent) {
-          this.pushLog(
-            'SYSTEM',
-            'INFO',
-            'ส่งสรุปพอร์ตประจำวัน 03:05 น. เข้า Webhook เรียบร้อยแล้ว',
-            'Sent 03:05 BKK daily portfolio summary to Webhook',
-          );
-        } else if (res.skipped !== 'DISABLED') {
-          // Release key so a transient webhook failure can retry on the next tick
-          await this.redis.releaseKey(summaryKey);
-        }
+      await this.maybeSendDailySummary(clock.utcDayKey);
+    }
+  }
+
+  /**
+   * Sends the daily summary at most once per UTC day, retrying failures with a back-off.
+   *  - "sent" marker is written only AFTER a successful send (a crash mid-send means a retry,
+   *    never a silently lost summary).
+   *  - an "attempt" claim (SET NX, 5-minute TTL) serialises attempts and spaces out retries, so a
+   *    failing webhook is retried ~11 times in the hour instead of on every 20-second refresh.
+   */
+  async maybeSendDailySummary(utcDayKey: string): Promise<void> {
+    const sentKey = `gt:bot:daily-summary:sent:${utcDayKey}`;
+    const attemptKey = `gt:bot:daily-summary:attempt:${utcDayKey}`;
+    if (await this.redis.hasKey(sentKey)) return;
+    if (!(await this.redis.acquireOnceKey(attemptKey, DAILY_SUMMARY_RETRY_BACKOFF_SEC))) return;
+
+    try {
+      const res = await this.trading.sendDailySummary(false);
+      if (res.sent || res.skipped === 'DISABLED') {
+        await this.redis.acquireOnceKey(sentKey, 129_600);
       }
+      if (res.sent) {
+        this.pushLog(
+          'SYSTEM',
+          'INFO',
+          'ส่งสรุปพอร์ตประจำวัน 03:05 น. เรียบร้อยแล้ว',
+          'Sent 03:05 BKK daily portfolio summary',
+        );
+      } else if (res.skipped !== 'DISABLED') {
+        this.logger.warn(`Daily summary not delivered — will retry in ${DAILY_SUMMARY_RETRY_BACKOFF_SEC}s`);
+      }
+    } catch (err) {
+      // The attempt claim expires on its own, so the next try happens after the back-off
+      this.logger.error(`Daily summary failed: ${(err as Error).message} — will retry after back-off`);
     }
   }
 
@@ -312,7 +334,15 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     }
 
     const latest = this.market.getLatest();
-    if (!latest) return;
+    if (!latest || !latest.hasBook) {
+      this.pushLog(
+        'R3',
+        'WARN',
+        'ข้ามสัญญาณ R3 เพราะยังไม่มีราคา Bid/Ask จริงจากตลาด',
+        'Skipped R3: no live order-book quote yet',
+      );
+      return;
+    }
 
     const spread = Number(latest.spreadUsd || '0');
     if (spread > PAXG_FEED_ABNORMAL_SPREAD_USD) {
@@ -339,6 +369,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         setupTag: `R3 · แรงส่งเช้า (${slot === '07' ? '14:00' : '16:00'})`,
         entryNote: `R3 auto: move ${evalR3.moveInAtr >= 0 ? '+' : ''}${evalR3.moveInAtr} ATR · spread $${spread.toFixed(2)}`,
         timeExitAt: this.trading.getTimeExitForRule('R3_MORNING'),
+        // Re-checked atomically under the account row lock
+        liveGuards: { forbidOppositeBotSide: true },
       });
       this.pushLog(
         'R3',
@@ -356,6 +388,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
    */
   @OnEvent(GOLD_TICK_EVENT)
   async onGoldTick(tick: GoldTick): Promise<void> {
+    // R1 triggers on the executable bid; without a real order-book quote there is nothing to act on
+    if (!tick.hasBook) return;
     if (this.processingTick) return;
     if (this.r1IsPreview || !this.r1Anchor || this.r1BuyLevel === null || this.r1SellLevel === null) {
       return;
@@ -364,8 +398,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     const clock = computeBangkokClockState(new Date());
     if (!clock.r1WindowActive) return;
 
-    const bid = Number(tick.bestBid || tick.price);
-    const ask = Number(tick.bestAsk || tick.price);
+    const bid = Number(tick.bestBid);
+    const ask = Number(tick.bestAsk);
     if (!Number.isFinite(bid) || !Number.isFinite(ask)) return;
 
     let triggerSide: Side | null = null;
@@ -413,7 +447,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
           rule: 'R1_ROUND50',
         },
       });
-      if (openR1Count >= 2) {
+      if (openR1Count >= MAX_CONCURRENT_LIVE_R1) {
         this.pushLog(
           'R1',
           'WARN',
@@ -432,8 +466,10 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         slDistanceUsd: this.r1Anchor.slDistance,
         tpDistanceUsd: this.r1Anchor.tpDistance,
         setupTag: `R1 · ทะลุ $${triggeredLevel}`,
-        entryNote: `R1 auto: ทะลุ $${triggeredLevel} · เข้าที่ ${triggerSide === 'LONG' ? 'Ask' : 'Bid'} · spread $${spread.toFixed(2)}`,
+        entryNote: `R1 auto: ทะลุ ${triggeredLevel} · เข้าที่ ${triggerSide === 'LONG' ? 'Ask' : 'Bid'} · spread ${spread.toFixed(2)}`,
         timeExitAt: this.trading.getTimeExitForRule('R1_ROUND50'),
+        // Re-checked atomically under the account row lock (the count above is only for the log)
+        liveGuards: { maxOpenSameRule: MAX_CONCURRENT_LIVE_R1 },
       });
 
       this.pushLog(
@@ -455,7 +491,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
    */
   async simulateSignal(dto: SimulateSignalDto) {
     const latest = this.market.getLatest();
-    if (!latest) {
+    if (!latest || !latest.hasBook) {
       throw new BadRequestException('กำลังรอราคาทองคำสดจากตลาด — ลองใหม่อีกครั้งใน 2 วินาที');
     }
     const account = await this.trading.ensureAccount();
@@ -558,7 +594,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       r1State = 'WAITING_WINDOW';
       r1ReasonTh = 'นอกช่วงเวลาเข้าไม้ (รอเปิดรอบ 14:00–00:59 น. เวลาไทย)';
       r1ReasonEn = 'Outside active window (14:00–00:59 BKK)';
-    } else if (openR1 >= 2) {
+    } else if (openR1 >= MAX_CONCURRENT_LIVE_R1) {
       r1State = 'MAX_POSITIONS';
       r1ReasonTh = 'ถือไม้ R1 จริงครบโควตา 2 ไม้พร้อมกันแล้ว';
       r1ReasonEn = 'Max 2 concurrent live R1 positions reached';
@@ -621,7 +657,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         slDistance: this.r1Anchor?.slDistance ?? null,
         tpDistance: this.r1Anchor?.tpDistance ?? null,
         openCount: openR1,
-        maxConcurrent: 2,
+        maxConcurrent: MAX_CONCURRENT_LIVE_R1,
         usedLevelsToday: Array.from(this.r1UsedLevels),
         reasonTh: r1ReasonTh,
         reasonEn: r1ReasonEn,

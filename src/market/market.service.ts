@@ -20,6 +20,11 @@ export interface GoldTick {
   bestBid: string;
   bestAsk: string;
   spreadUsd: string;
+  /**
+   * True once a real order-book quote (bookTicker) has arrived on the current connection.
+   * Before that, bestBid/bestAsk are only the last trade price, so nothing may be filled on them.
+   */
+  hasBook: boolean;
   open24h: string;
   high24h: string;
   low24h: string;
@@ -317,6 +322,7 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
                 bestBid: bk.b,
                 bestAsk: bk.a,
                 spreadUsd: spread.toFixed(2),
+                hasBook: true,
               };
             }
           }
@@ -339,6 +345,7 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
           bestBid: bid,
           bestAsk: ask,
           spreadUsd: spread.toFixed(2),
+          hasBook: this.bestBid !== null && this.bestAsk !== null,
           open24h: d.o,
           high24h: d.h,
           low24h: d.l,
@@ -360,6 +367,10 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
     ws.on('error', (err) => this.logger.warn(`Gold WS error: ${err.message}`));
     ws.on('close', () => {
       this.connected = false;
+      // The old quote is stale after a disconnect: require a fresh bookTicker before any fill
+      this.bestBid = null;
+      this.bestAsk = null;
+      if (this.latestTick) this.latestTick = { ...this.latestTick, hasBook: false };
       if (this.shuttingDown) return;
       this.reconnectAttempt += 1;
       const delay = Math.min(30_000, 1_000 * Math.pow(2, Math.min(this.reconnectAttempt, 5)));
