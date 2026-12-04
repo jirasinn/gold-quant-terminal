@@ -1,7 +1,7 @@
 {
   "name": "gold-quant-terminal",
   "version": "1.0.0",
-  "description": "Personal Deterministic Gold (XAU/PAXG) Auto-Bot & Paper Forward-Test Engine with Dual-Wallet Double-Entry Ledger, Redis Atomic Locks, Wilder ATR Rules (R1/R3), and Real-Time Bid/Ask Execution.",
+  "description": "Personal Deterministic Gold (XAU/PAXG) Auto-Bot & Paper Forward-Test Engine with Dual-Wallet Double-Entry Ledger, PostgreSQL Row Locks, Wilder ATR Rules (R1/R3), and Real-Time Bid/Ask Execution.",
   "private": true,
   "scripts": {
     "build": "nest build",

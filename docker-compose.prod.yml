@@ -49,7 +49,11 @@ services:
       REDIS_URL: redis://redis:6379
       STRICT_REDIS_LOCKS: "true"
       MARKET_STREAM_ENABLED: "true"
-      API_KEY: ${GOLD_API_KEY:-}
+      NODE_ENV: production
+      API_KEY: ${GOLD_API_KEY:?Set GOLD_API_KEY in .env.prod (openssl rand -hex 32)}
+      # Alerts go to the internal line-bot notify port; the URL is server config, never set via the API
+      LINE_BRIDGE_URL: http://line-bot:8081/api/notify
+      NOTIFY_API_KEY: ${NOTIFY_API_KEY:?Set NOTIFY_API_KEY in .env.prod}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3005,http://127.0.0.1:3005}
       LINE_CHANNEL_ACCESS_TOKEN: ${LINE_CHANNEL_ACCESS_TOKEN:-}
       LINE_USER_ID: ${LINE_DEFAULT_USER_ID:-}
@@ -80,7 +84,7 @@ services:
       NOTIFY_API_KEY: ${NOTIFY_API_KEY:?Set NOTIFY_API_KEY in .env.prod}
       REDIS_ADDR: redis:6379
       GOLD_API_BASE_URL: http://gold-terminal:3005
-      GOLD_API_KEY: ${GOLD_API_KEY:-}
+      GOLD_API_KEY: ${GOLD_API_KEY:?Set GOLD_API_KEY in .env.prod}
     depends_on:
       gold-terminal:
         condition: service_healthy
@@ -92,7 +96,8 @@ services:
   # For a permanent URL (free with Cloudflare account), replace command with:
   #   ["tunnel", "--no-autoupdate", "run", "--token", "${CLOUDFLARE_TUNNEL_TOKEN}"]
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    # Pinned (verified on Docker Hub 2026-12-03); bump deliberately, never track :latest
+    image: cloudflare/cloudflared:2026.11.2
     restart: unless-stopped
     command: ["tunnel", "--no-autoupdate", "--url", "http://line-bot:8080"]
     depends_on:

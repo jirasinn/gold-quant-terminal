@@ -37,6 +37,34 @@ const LINE_HEX_COLORS: Record<WebhookAlertPayload['color'], string> = {
 export const LINE_PUSH_API_URL = 'https://api.line.me/v2/bot/message/push';
 export const DEFAULT_LINE_BRIDGE_URL = 'http://127.0.0.1:8081/api/notify';
 
+/**
+ * The LINE bridge endpoint comes from server configuration ONLY (LINE_BRIDGE_URL), never from a
+ * value stored through the API. The bridge request carries the notify key, so letting a caller
+ * choose the URL would let them redirect that key to their own server.
+ */
+export function resolveLineBridgeUrl(): string {
+  return process.env.LINE_BRIDGE_URL?.trim() || DEFAULT_LINE_BRIDGE_URL;
+}
+
+/** Notify key for the bridge: server env first, then the value saved from the dashboard. */
+export function resolveNotifyApiKey(stored: string | null | undefined): string {
+  return process.env.NOTIFY_API_KEY?.trim() || stored?.trim() || '';
+}
+
+/**
+ * A webhook URL is itself a credential (e.g. a Discord webhook token is in the path), so API
+ * responses only ever expose scheme + host.
+ */
+export function maskWebhookUrl(url: string | null | undefined): string | null {
+  if (!url?.trim()) return null;
+  try {
+    const u = new URL(url.trim());
+    return `${u.protocol}//${u.host}/…`;
+  } catch {
+    return '(invalid URL)';
+  }
+}
+
 export function isDiscordWebhookUrl(url: string): boolean {
   return /^https:\/\/(ptb\.|canary\.)?(discord|discordapp)\.com\/api\/webhooks\//i.test(
     url.trim(),

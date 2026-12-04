@@ -416,7 +416,7 @@
           <div class="shadow-head">
             <div>
               <h3>เปรียบเทียบบอทจริง vs โยนเหรียญสุ่มทิศ (Shadow Random Baseline)</h3>
-              <p class="hint">ทุกไม้ R1/R3 ระบบจะเปิดไม้สุ่มทิศคู่ขนานด้วย SL/TP และเวลาออกเดียวกัน เพื่อพิสูจน์ว่าชนะการสุ่มจริงไหม</p>
+              <p class="hint">ทุกไม้ R1/R3 ระบบจะเปิดไม้สุ่มทิศคู่ขนานด้วย SL/TP และเวลาออกเดียวกัน เพื่อเทียบว่าการเลือกทิศดีกว่าโยนเหรียญไหม (ทดสอบแค่ทิศ ไม่ใช่หลักฐานว่าระบบทำกำไร)</p>
             </div>
             <div class="cost-compare-nums mono">
               <div><span>บอทจริง (R)</span><strong class="pos" id="sh-bot-r">0.00R</strong></div>
@@ -431,7 +431,7 @@
           <button class="tab-btn active" data-tab="breakdown" type="button">สรุปตามกฎ &amp; ช่วงตลาด</button>
           <button class="tab-btn" data-tab="trades" type="button">ประวัติไม้ที่ปิดแล้ว</button>
           <button class="tab-btn" data-tab="ledger" type="button">สมุดบัญชี 2 กระเป๋า (Ledger)</button>
-          <button class="tab-btn" data-tab="replay" type="button">จำลองย้อนหลัง 60 วัน (Replay)</button>
+          <button class="tab-btn" data-tab="replay" type="button">จำลองย้อนหลัง (Replay)</button>
         </div>
 
         <div class="tab-panel active" id="panel-breakdown">
@@ -491,7 +491,7 @@
           <div class="replay-bar">
             <div>
               <h3>จำลองย้อนหลังบนแท่ง H1 จริงของ Binance (ไม่กระทบยอดเงินจริงในพอร์ต)</h3>
-              <p class="hint">ใช้ตรวจพฤติกรรมระบบ 2 กระเป๋า (+5% ตัดเข้าตู้เซฟ) และเทียบต้นทุน MT5 vs Spot — ห้ามใช้ปรับจูนสูตรโกงกราฟเก่า</p>
+              <p class="hint">ใช้ตรวจพฤติกรรมระบบ 2 กระเป๋า (+5% ตัดเข้าตู้เซฟ) และเทียบต้นทุน MT5 vs Spot — ห้ามใช้ปรับจูนสูตรโกงกราฟเก่า · ผลจากแท่ง H1 มีสมมติฐานการ fill (ชี้ที่จำนวนไม้เพื่อดู) จึงเป็นเครื่องมือวิจัย ไม่ใช่หลักฐานว่าระบบทำกำไร</p>
             </div>
             <div class="btn-row">
               <select id="inp-replay-days" class="compact-select">
@@ -628,8 +628,8 @@
 
           <div id="notify-fields-bridge" class="notify-group">
             <label class="field">
-              <span>Go LINE Bot URL (Internal Port 8081)</span>
-              <input type="url" id="inp-bridge-url" value="http://127.0.0.1:8081/api/notify" placeholder="http://127.0.0.1:8081/api/notify" />
+              <span>Go LINE Bot URL (ตั้งที่เซิร์ฟเวอร์ผ่าน LINE_BRIDGE_URL · แก้จากหน้านี้ไม่ได้)</span>
+              <input type="url" id="inp-bridge-url" value="http://127.0.0.1:8081/api/notify" readonly />
             </label>
             <div class="form-row-2">
               <label class="field">

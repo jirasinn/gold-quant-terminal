@@ -1,9 +1,11 @@
 import { Controller, Get, HttpStatus, Res } from '@nestjs/common';
 import { Response } from 'express';
+import { Public } from '../common/api-key.guard';
 import { MarketService } from '../market/market.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
 
+@Public()
 @Controller('health')
 export class HealthController {
   private readonly startedAt = Date.now();

@@ -1,22 +1,28 @@
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
+import { configuredApiKey, isProduction, productionApiKeyProblem } from './common/api-key.guard';
+import { resolveAllowedOrigins } from './common/cors.config';
 
 async function bootstrap() {
   const logger = new Logger('GoldTerminal');
   const app = await NestFactory.create(AppModule);
 
-  const port = Number(process.env.PORT ?? 3005);
-  const allowedOrigins = (
-    process.env.CORS_ORIGIN ?? `http://localhost:${port},http://127.0.0.1:${port}`
-  )
-    .split(',')
-    .map((o) => o.trim())
-    .filter(Boolean);
+  // Fail fast: a production deployment must never expose money-mutating routes without a key.
+  const keyProblem = productionApiKeyProblem();
+  if (keyProblem) {
+    logger.error(`Refusing to start in production: ${keyProblem}. Set API_KEY (e.g. openssl rand -hex 32).`);
+    await app.close();
+    process.exit(1);
+  }
+  if (!isProduction() && !configuredApiKey()) {
+    logger.warn('API_KEY is not set — API is open to any local caller (development mode only).');
+  }
 
+  const port = Number(process.env.PORT ?? 3005);
   app.setGlobalPrefix('api');
   app.enableCors({
-    origin: allowedOrigins,
+    origin: resolveAllowedOrigins(),
     credentials: true,
   });
   app.useGlobalPipes(

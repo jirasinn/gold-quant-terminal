@@ -151,11 +151,37 @@
     toastTimer = setTimeout(() => { el.hidden = true; }, 3800);
   }
 
-  async function api(path, opts = {}) {
-    const res = await fetch(path, {
-      headers: { 'Content-Type': 'application/json' },
-      ...opts,
-    });
+  // The API key is kept only in this browser (localStorage) and sent with every API call.
+  function getApiKey() {
+    try {
+      return localStorage.getItem('gq_api_key') || '';
+    } catch {
+      return '';
+    }
+  }
+
+  function promptForApiKey() {
+    const entered = window.prompt('ใส่ API Key ของ Gold Terminal (ค่า API_KEY ในไฟล์ .env)');
+    if (!entered || !entered.trim()) return false;
+    try {
+      localStorage.setItem('gq_api_key', entered.trim());
+    } catch {
+      // Storage blocked: key lives only for this page load
+      state.apiKeyFallback = entered.trim();
+    }
+    return true;
+  }
+
+  async function api(path, opts = {}, retried = false) {
+    const key = getApiKey() || state.apiKeyFallback || '';
+    const headers = { 'Content-Type': 'application/json' };
+    if (key) headers['X-API-Key'] = key;
+    const res = await fetch(path, { ...opts, headers: { ...headers, ...(opts.headers || {}) } });
+    if (res.status === 401 && !retried) {
+      // Parallel calls fail together: only the first one prompts, the rest retry with the new key
+      const current = getApiKey() || state.apiKeyFallback || '';
+      if (current !== key || promptForApiKey()) return api(path, opts, true);
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
     return data;
@@ -456,11 +482,11 @@
     if (a.notifyChannel && !state.notifyChannelDirty) {
       setNotifyChannelUI(a.notifyChannel);
     }
-    if (document.activeElement !== $('inp-bridge-url') && a.notifyChannel === 'LINE_BRIDGE' && a.notifyWebhookUrl) {
-      $('inp-bridge-url').value = a.notifyWebhookUrl;
-    }
-    if (document.activeElement !== $('inp-webhook') && a.notifyChannel === 'WEBHOOK' && a.notifyWebhookUrl) {
-      $('inp-webhook').value = a.notifyWebhookUrl;
+    // Bridge URL is server configuration (LINE_BRIDGE_URL) — shown read-only, never editable here
+    if (a.lineBridgeUrl) $('inp-bridge-url').value = a.lineBridgeUrl;
+    // The saved webhook URL is a credential: the API returns only scheme + host
+    if (a.hasNotifyWebhookUrl && a.notifyWebhookUrlMasked && $('inp-webhook')) {
+      $('inp-webhook').placeholder = `บันทึกไว้แล้ว (${a.notifyWebhookUrlMasked}) — เว้นว่างเพื่อใช้ค่าเดิม`;
     }
     if (a.lineUserId) {
       if (document.activeElement !== $('inp-line-uid-bridge')) $('inp-line-uid-bridge').value = a.lineUserId;
@@ -535,9 +561,10 @@
           </div>
           <div class="pos-actions">
             <button class="btn btn-outline btn-xs" data-act="close" data-id="${p.id}" type="button">ปิดไม้ทันที</button>
+            ${p.isSimulated ? `
             <button class="btn btn-good btn-xs" data-act="sim-tp" data-id="${p.id}" type="button">จำลองชน TP (+2R)</button>
             <button class="btn btn-ghost btn-xs" data-act="sim-be" data-id="${p.id}" type="button">จำลอง BE 90%</button>
-            <button class="btn btn-danger-outline btn-xs" data-act="sim-sl" data-id="${p.id}" type="button">จำลองชน SL (-1R)</button>
+            <button class="btn btn-danger-outline btn-xs" data-act="sim-sl" data-id="${p.id}" type="button">จำลองชน SL (-1R)</button>` : ''}
           </div>
         </div>`;
       })
@@ -795,10 +822,8 @@
     const ch = state.notifyChannel || 'LINE_BRIDGE';
     const payload = { notifyChannel: ch };
     if (ch === 'LINE_BRIDGE') {
-      const url = $('inp-bridge-url').value.trim();
       const uid = $('inp-line-uid-bridge').value.trim();
       const key = $('inp-notify-key').value.trim();
-      if (url) payload.notifyWebhookUrl = url;
       if (uid) payload.lineUserId = uid;
       if (key) payload.notifyApiKey = key;
     } else if (ch === 'LINE_DIRECT') {
@@ -928,7 +953,7 @@
             method: 'POST',
             body: JSON.stringify({ outcome: map[act] }),
           });
-          showToast(act === 'sim-be' ? 'ย้าย Stop Loss มาเท่าทุน (BE 90%) แล้ว' : 'จำลองปิดไม้เรียบร้อย — ดูผลที่ตู้เซฟและหน้าสถิติ');
+          showToast(act === 'sim-be' ? 'ย้าย Stop Loss มาเท่าทุน (BE 90%) แล้ว' : 'จำลองปิดไม้ฝึกซ้อมแล้ว — ดูผลที่หน้าสถิติ (โหมด SIM · ไม่กระทบเงินในตู้เซฟ/พอร์ตบอท)');
         }
         await refreshAll();
       } catch (err) {
@@ -1062,15 +1087,21 @@
         $('rp-bot').textContent = `${fmtThb(rp.startBotThb)} → ${fmtThb(rp.endBotThb)}`;
         $('rp-total').textContent = `รวม 2 กระเป๋าจบที่ ${fmtThb(rp.endTotalThb)}`;
         const mc = rp.shadowMonteCarlo;
-        const shadowRef = mc ? `${mc.medianTotalR}R (med ${mc.seeds}x)` : `${rp.shadowQuant.totalR}R`;
+        const mcSamples = mc ? Number(mc.samples).toLocaleString('en-US') : '';
+        const shadowRef = mc ? `${mc.medianTotalR}R (มัธยฐานสุ่ม ${mcSamples} รอบ)` : `${rp.shadowQuant.totalR}R`;
         $('rp-r').textContent = `${Number(rp.botQuant.totalR) >= 0 ? '+' : ''}${rp.botQuant.totalR}R vs ${shadowRef}`;
         $('rp-tstat').textContent = mc
-          ? `t=${rp.botQuant.tStat} · เหนือสุ่ม ${Number(rp.edgeOverRandomR) >= 0 ? '+' : ''}${rp.edgeOverRandomR}R (ชนะ ${mc.botBeatPct}% ของ 100 สุ่ม)`
+          ? `t=${rp.botQuant.tStat} · เหนือสุ่ม ${Number(rp.edgeOverRandomR) >= 0 ? '+' : ''}${rp.edgeOverRandomR}R · p=${mc.pValue} (ทิศสุ่ม ${mcSamples} รอบ · ทดสอบแค่การเลือกทิศ)`
           : `t=${rp.botQuant.tStat} · เหนือสุ่ม ${Number(rp.edgeOverRandomR) >= 0 ? '+' : ''}${rp.edgeOverRandomR}R`;
+        if (mc && mc.nullHypothesis) $('rp-tstat').title = mc.nullHypothesis;
         $('rp-cost').textContent = `${rp.mt5TotalR}R vs ${rp.spotTotalR}R`;
         $('rp-cost-delta').textContent = `Spot กินขอบต่าง ${rp.costDeltaR}R`;
         $('rp-dd').textContent = `${rp.maxDrawdownPct}%${rp.circuitBreakerTripped ? ' (CB ลั่น!)' : ''}`;
-        $('rp-trades').textContent = `${rp.totalTrades} ไม้ (${rp.daysAnalyzed} วัน · Win ${rp.winRate}%)`;
+        const ambiguous = Number(rp.intrabarAmbiguousEntries || 0);
+        $('rp-trades').textContent =
+          `${rp.totalTrades} ไม้ (${rp.daysAnalyzed} วัน · Win ${rp.winRate}%)` +
+          (ambiguous > 0 ? ` · ${ambiguous} ไม้ผลขึ้นกับลำดับราคาในแท่ง H1` : '');
+        if (rp.fillModel) $('rp-trades').title = rp.fillModel;
 
         if (!state.replayChart) {
           const created = createMiniLineChart('replay-chart');
@@ -1137,7 +1168,17 @@
   }
 
   function connectSocket() {
-    const socket = io();
+    let sentKey = getApiKey() || state.apiKeyFallback || '';
+    const socket = io({ auth: { apiKey: sentKey } });
+    socket.on('auth:error', () => {
+      // If a parallel REST 401 already prompted and saved a new key, reuse it without prompting twice
+      const current = getApiKey() || state.apiKeyFallback || '';
+      if (current !== sentKey || promptForApiKey()) {
+        sentKey = getApiKey() || state.apiKeyFallback || '';
+        socket.auth = { apiKey: sentKey };
+        socket.connect();
+      }
+    });
     socket.on('connect', () => {
       const el = $('ws-status');
       el.textContent = 'LIVE · สด';
