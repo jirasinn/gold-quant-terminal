@@ -1,6 +1,6 @@
 import { ExecutionContext, UnauthorizedException } from '@nestjs/common';
 import Decimal from 'decimal.js';
-import { ApiKeyGuard } from '../common/api-key.guard';
+import { ApiKeyGuard, productionApiKeyProblem } from '../common/api-key.guard';
 import { calculateThaiGold965Baht, classifyBangkokSession } from '../config/assets.config';
 import { computeEMA, computeRSI, computeSMA, computeWilderATR } from '../market/indicators';
 import { buildBalancedJournalRows, buildPositionCloseLegs } from './ledger.util';
@@ -16,13 +16,22 @@ import {
   computeTradeCostsUsd,
   evaluateProfitSkim,
 } from './quant.util';
-import { runHistoricalReplay } from './replay.util';
+import {
+  breakoutFillPrice,
+  MONTE_CARLO_SAMPLES,
+  postEntryRange,
+  REPLAY_FILL_MODEL,
+  resolveStopsOnBar,
+  runHistoricalReplay,
+} from './replay.util';
 import { TradingService } from './trading.service';
 import {
   buildLineBridgeBody,
   buildLineFlexPushBody,
   buildWebhookBody,
   isDiscordWebhookUrl,
+  maskWebhookUrl,
+  resolveLineBridgeUrl,
 } from './webhook.util';
 
 describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', () => {
@@ -276,27 +285,72 @@ describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', 
       volume: 10000,
     }));
 
-    const res = runHistoricalReplay(h1Bars, d1Bars, {
+    const replayCfg = {
       vaultThb: 1000,
       botThb: 1000,
-      skimMode: 'HYBRID_50_50',
+      skimMode: 'HYBRID_50_50' as const,
       skimTriggerPct: 5,
       riskPerTradePct: 1,
       maxDrawdownPct: 15,
-      costModel: 'MT5_RAW',
+      costModel: 'MT5_RAW' as const,
       r1Enabled: true,
       r3Enabled: true,
       r3MacroGuard: true,
       usdThb: 34,
-    });
+    };
+    const res = runHistoricalReplay(h1Bars, d1Bars, replayCfg);
 
     expect(res.totalTrades).toBeGreaterThan(0);
     expect(res.rCurve.bot.length).toBeGreaterThan(1);
     expect(Number(res.mt5TotalR)).toBeGreaterThan(Number(res.spotTotalR));
     expect(Number(res.endVaultThb)).toBeGreaterThanOrEqual(1000);
-    expect(res.shadowMonteCarlo.seeds).toBe(100);
+    expect(res.shadowMonteCarlo.samples).toBe(MONTE_CARLO_SAMPLES);
+    expect(res.fillModel).toBe(REPLAY_FILL_MODEL);
+    expect(res.intrabarAmbiguousEntries).toBeGreaterThanOrEqual(0);
+    expect(res.intrabarAmbiguousEntries).toBeLessThanOrEqual(res.totalTrades);
+    expect(res.shadowMonteCarlo.nullHypothesis).toMatch(/coin-flip direction/);
     expect(Number(res.shadowMonteCarlo.botBeatPct)).toBeGreaterThanOrEqual(0);
     expect(Number(res.shadowMonteCarlo.botBeatPct)).toBeLessThanOrEqual(100);
+    const p = Number(res.shadowMonteCarlo.pValue);
+    expect(p).toBeGreaterThan(0);
+    expect(p).toBeLessThanOrEqual(1);
+
+    // Deterministic: the same input gives the same result, Monte Carlo included
+    expect(runHistoricalReplay(h1Bars, d1Bars, replayCfg)).toEqual(res);
+  });
+
+  it('replay fills: SL beats TP in one bar, gaps fill at the open, R1 entry bar uses the post-entry path', () => {
+    const bar = (open: number, high: number, low: number, close = open) => ({ time: 0, open, high, low, close, volume: 1 });
+
+    // Both SL (100) and TP (110) inside the bar → SL
+    expect(resolveStopsOnBar('LONG', 100, 110, bar(105, 111, 99))).toEqual({ price: 100, hit: 'SL' });
+    // Bar opens below the LONG stop → filled at the open, not at the stop (loss bigger than 1R)
+    expect(resolveStopsOnBar('LONG', 100, 110, bar(97, 101, 96))).toEqual({ price: 97, hit: 'SL' });
+    // Bar opens above the SHORT stop → filled at the open
+    expect(resolveStopsOnBar('SHORT', 100, 90, bar(103, 104, 99))).toEqual({ price: 103, hit: 'SL' });
+    // TP only
+    expect(resolveStopsOnBar('LONG', 100, 110, bar(105, 112, 101))).toEqual({ price: 110, hit: 'TP' });
+    expect(resolveStopsOnBar('LONG', 100, 110, bar(105, 108, 101))).toBeNull();
+
+    // Intrabar (R1) entry bar, LONG filled at 106:
+    // open nearer the low → path O→L→H→C: the low (99) printed BEFORE the entry is not a stop-out
+    expect(postEntryRange(bar(104, 112, 99, 111), 106)).toEqual({ low: 106, high: 112 });
+    expect(resolveStopsOnBar('LONG', 100, 110, bar(104, 112, 99, 111), 106)).toEqual({ price: 110, hit: 'TP' });
+    // open nearer the high → path O→H→L→C: the entry happens on the way up, the low comes after it
+    expect(postEntryRange(bar(104, 108, 99, 107), 106)).toEqual({ low: 99, high: 108 });
+    expect(resolveStopsOnBar('LONG', 100, 110, bar(104, 108, 99, 107), 106)).toEqual({ price: 100, hit: 'SL' });
+    // After the entry both are reachable → SL still wins
+    expect(resolveStopsOnBar('LONG', 100, 110, bar(104, 112, 99, 99.5), 106)).toEqual({ price: 100, hit: 'SL' });
+    // Neither reachable after the entry
+    expect(resolveStopsOnBar('LONG', 100, 110, bar(105, 108, 104, 107), 106)).toBeNull();
+    // SHORT mirror: open nearer the high → O→H→L→C, the high (101) before the entry at 95 does not count
+    expect(resolveStopsOnBar('SHORT', 100, 90, bar(97, 101, 89, 90), 95)).toEqual({ price: 90, hit: 'TP' });
+
+    // Breakout entries: a gap through the level fills at the open, never at the better level price
+    expect(breakoutFillPrice('LONG', 4500, bar(4510, 4520, 4505))).toBe(4510);
+    expect(breakoutFillPrice('LONG', 4500, bar(4490, 4520, 4485))).toBe(4500);
+    expect(breakoutFillPrice('SHORT', 4450, bar(4440, 4445, 4430))).toBe(4440);
+    expect(breakoutFillPrice('SHORT', 4450, bar(4460, 4462, 4440))).toBe(4450);
   });
 
   it('enforces True Double-Entry Ledger conservation (SUM === 0.0000) and rejects unbalanced journals', () => {
@@ -342,6 +396,7 @@ describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', 
   it('ApiKeyGuard rejects missing/wrong keys with 401 when API_KEY is set and allows valid keys', () => {
     const guard = new ApiKeyGuard();
     const prevKey = process.env.API_KEY;
+    const prevEnv = process.env.NODE_ENV;
     const makeCtx = (headers: Record<string, string>) =>
       ({
         switchToHttp: () => ({
@@ -350,7 +405,9 @@ describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', 
       }) as unknown as ExecutionContext;
 
     try {
+      process.env.NODE_ENV = 'test';
       delete process.env.API_KEY;
+      // Local development without a key: allowed (bootstrap logs a warning)
       expect(guard.canActivate(makeCtx({}))).toBe(true);
 
       process.env.API_KEY = 'super-secret-quant-key';
@@ -365,6 +422,51 @@ describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', 
     } finally {
       if (prevKey === undefined) delete process.env.API_KEY;
       else process.env.API_KEY = prevKey;
+      process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it('ApiKeyGuard fails closed in production when API_KEY is missing, and bootstrap refuses weak keys', () => {
+    const guard = new ApiKeyGuard();
+    const prevKey = process.env.API_KEY;
+    const prevEnv = process.env.NODE_ENV;
+    const ctx = {
+      switchToHttp: () => ({ getRequest: () => ({ headers: {} }) }),
+    } as unknown as ExecutionContext;
+
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.API_KEY;
+      expect(() => guard.canActivate(ctx)).toThrow(UnauthorizedException);
+      expect(productionApiKeyProblem()).toMatch(/not set/);
+
+      process.env.API_KEY = 'short';
+      expect(productionApiKeyProblem()).toMatch(/shorter than/);
+
+      process.env.API_KEY = '0123456789abcdef0123456789abcdef';
+      expect(productionApiKeyProblem()).toBeNull();
+    } finally {
+      if (prevKey === undefined) delete process.env.API_KEY;
+      else process.env.API_KEY = prevKey;
+      process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it('never exposes a stored webhook URL and resolves the LINE bridge URL from server config only', () => {
+    expect(maskWebhookUrl('https://discord.com/api/webhooks/123/SECRET-TOKEN')).toBe(
+      'https://discord.com/…',
+    );
+    expect(maskWebhookUrl(null)).toBeNull();
+
+    const prev = process.env.LINE_BRIDGE_URL;
+    try {
+      delete process.env.LINE_BRIDGE_URL;
+      expect(resolveLineBridgeUrl()).toBe('http://127.0.0.1:8081/api/notify');
+      process.env.LINE_BRIDGE_URL = 'http://line-bot:8081/api/notify';
+      expect(resolveLineBridgeUrl()).toBe('http://line-bot:8081/api/notify');
+    } finally {
+      if (prev === undefined) delete process.env.LINE_BRIDGE_URL;
+      else process.env.LINE_BRIDGE_URL = prev;
     }
   });
 
@@ -391,7 +493,6 @@ describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', 
     const svc = new TradingService(
       prismaMock as never,
       {} as never,
-      {} as never,
       { emit: jest.fn() } as never,
     );
     const closeSpy = jest.spyOn(svc, 'closePosition').mockResolvedValue({} as never);
@@ -403,6 +504,7 @@ describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', 
       bestBid: '4491.00',
       bestAsk: '4492.00',
       spreadUsd: '1.00',
+      hasBook: true,
       open24h: '4500.00',
       high24h: '4530',
       low24h: '4470',
@@ -422,6 +524,7 @@ describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', 
       bestBid: '4489.50',
       bestAsk: '4490.50',
       spreadUsd: '1.00',
+      hasBook: true,
       open24h: '4500.00',
       high24h: '4530',
       low24h: '4470',
@@ -434,5 +537,46 @@ describe('Gold Quant Terminal — Core Math, Indicators & Deterministic Rules', 
     });
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(closeSpy).toHaveBeenCalledWith('pos-long-1', 'STOP_LOSS', '4489.50');
+  });
+
+  it('never triggers or fills an exit before a real order-book quote exists (hasBook=false)', async () => {
+    const longPos = {
+      id: 'pos-long-nobook',
+      side: 'LONG',
+      rule: 'R1_ROUND50',
+      isSimulated: false,
+      entryPrice: new Decimal('4500'),
+      stopLoss: new Decimal('4490'),
+      takeProfit: new Decimal('4520'),
+      breakevenMoved: false,
+      timeExitAt: null,
+    };
+    const prismaMock = {
+      position: { findMany: jest.fn().mockResolvedValue([longPos]) },
+      shadowTrade: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    const svc = new TradingService(prismaMock as never, {} as never, { emit: jest.fn() } as never);
+    const closeSpy = jest.spyOn(svc, 'closePosition').mockResolvedValue({} as never);
+
+    // Without a book, bid/ask are just the last trade (4480 < SL) — must be ignored entirely
+    await svc.evaluateOpenPositions({
+      symbol: 'PAXGUSDT',
+      price: '4480.00',
+      bestBid: '4480.00',
+      bestAsk: '4480.00',
+      spreadUsd: '0.00',
+      hasBook: false,
+      open24h: '4500.00',
+      high24h: '4530',
+      low24h: '4470',
+      volume24hQuote: '1000000',
+      changePct24h: '0.1',
+      usdThb: '34.0',
+      thaiGold965Baht: '72000',
+      session: 'LONDON',
+      updatedAt: new Date().toISOString(),
+    });
+    expect(prismaMock.position.findMany).not.toHaveBeenCalled();
+    expect(closeSpy).not.toHaveBeenCalled();
   });
 });

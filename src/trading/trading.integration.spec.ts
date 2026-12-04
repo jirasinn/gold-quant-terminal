@@ -28,6 +28,7 @@ describeIntegration('Gold Quant Terminal — Real PostgreSQL & Redis Integration
       bestBid: '4499.80',
       bestAsk: '4500.20',
       spreadUsd: '0.40',
+      hasBook: true,
       open24h: '4480.00',
       high24h: '4550.00',
       low24h: '4450.00',
@@ -46,7 +47,6 @@ describeIntegration('Gold Quant Terminal — Real PostgreSQL & Redis Integration
 
     trading = new TradingService(
       prisma,
-      redis,
       marketStub as never,
       new EventEmitter2(),
     );
@@ -71,7 +71,8 @@ describeIntegration('Gold Quant Terminal — Real PostgreSQL & Redis Integration
       where: { id: PERSONAL_ACCOUNT_ID },
     });
     const openPositions = await prisma.position.findMany({
-      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
+      // SIM positions never lock real margin, so only LIVE positions back the BOT_MARGIN bucket
+      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
       select: { marginUsedThb: true },
     });
     const entries = await prisma.ledgerEntry.findMany({
@@ -128,7 +129,7 @@ describeIntegration('Gold Quant Terminal — Real PostgreSQL & Redis Integration
         setupTag: `Concurrent-${idx}`,
         entryNote: 'concurrency test',
         timeExitAt: null,
-        isSimulated: true,
+        isSimulated: false,
       }),
     );
     const transferPromises = [
@@ -159,7 +160,7 @@ describeIntegration('Gold Quant Terminal — Real PostgreSQL & Redis Integration
         setupTag: 'Concurrent-Wave2',
         entryNote: 'wave 2',
         timeExitAt: null,
-        isSimulated: true,
+        isSimulated: false,
       }),
     ]);
 
@@ -176,7 +177,7 @@ describeIntegration('Gold Quant Terminal — Real PostgreSQL & Redis Integration
       setupTag: 'DoubleCloseRace',
       entryNote: 'race test',
       timeExitAt: null,
-      isSimulated: true,
+      isSimulated: false,
     });
 
     const settled = await Promise.allSettled([
@@ -205,7 +206,7 @@ describeIntegration('Gold Quant Terminal — Real PostgreSQL & Redis Integration
       setupTag: 'BidAskLiveDB',
       entryNote: 'bid ask e2e',
       timeExitAt: null,
-      isSimulated: true,
+      isSimulated: false,
     });
 
     // Last trade price 4488 touches SL (4490), but bestBid 4491 does NOT -> must stay OPEN
@@ -233,27 +234,123 @@ describeIntegration('Gold Quant Terminal — Real PostgreSQL & Redis Integration
     await assertTrueDoubleEntryConservation();
   });
 
-  it('enforces tokenized Lua Redis lock ownership and atomic SET NX once-keys', async () => {
-    const posId = `lock-test-${Date.now()}`;
-    const tokenA = await redis.acquireCloseLock(posId, 10);
-    expect(tokenA).toBeTruthy();
+  it('keeps SIM (practice) trades completely out of real balances, ledger, skim and circuit breaker', async () => {
+    const before = await prisma.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
+    const ledgerBefore = await prisma.ledgerEntry.count({ where: { accountId: PERSONAL_ACCOUNT_ID } });
 
-    // Another caller cannot acquire while held
-    const tokenContender = await redis.acquireCloseLock(posId, 10);
-    expect(tokenContender).toBeNull();
+    const sim = await trading.openBotPosition({
+      rule: 'R1_ROUND50',
+      side: 'LONG',
+      entryPrice: '4500.00',
+      slDistanceUsd: 10,
+      tpDistanceUsd: 20,
+      setupTag: 'SimIsolation',
+      entryNote: 'sim isolation',
+      timeExitAt: null,
+      isSimulated: true,
+    });
+    // A forced STOP_LOSS on a SIM position must not touch money or trip the breaker
+    await trading.simulatePositionOutcome(sim.id, 'STOP_LOSS');
 
-    // Wrong token cannot release the lock
-    const wrongRelease = await redis.releaseCloseLock(posId, 'wrong-token-value');
-    expect(wrongRelease).toBe(false);
+    const after = await prisma.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
+    const ledgerAfter = await prisma.ledgerEntry.count({ where: { accountId: PERSONAL_ACCOUNT_ID } });
+    const closedSim = await prisma.position.findUniqueOrThrow({ where: { id: sim.id } });
 
-    // Owner token releases cleanly, allowing re-acquisition
-    const ownerRelease = await redis.releaseCloseLock(posId, tokenA!);
-    expect(ownerRelease).toBe(true);
+    expect(closedSim.status).toBe('CLOSED');
+    expect(Number(closedSim.rMultiple)).toBeLessThan(0);
+    expect(after.botBalanceThb.toString()).toBe(before.botBalanceThb.toString());
+    expect(after.vaultBalanceThb.toString()).toBe(before.vaultBalanceThb.toString());
+    expect(after.botPeakEquityThb.toString()).toBe(before.botPeakEquityThb.toString());
+    expect(after.circuitBreakerTripped).toBe(false);
+    expect(ledgerAfter).toBe(ledgerBefore);
+    await assertTrueDoubleEntryConservation();
+  });
 
-    const tokenB = await redis.acquireCloseLock(posId, 10);
-    expect(tokenB).toBeTruthy();
-    await redis.releaseCloseLock(posId, tokenB!);
+  it('refuses to force a simulated outcome on a LIVE position', async () => {
+    const live = await trading.openBotPosition({
+      rule: 'R3_MORNING',
+      side: 'SHORT',
+      entryPrice: '4500.00',
+      slDistanceUsd: 10,
+      tpDistanceUsd: 20,
+      setupTag: 'LiveNoForce',
+      entryNote: 'live',
+      timeExitAt: null,
+      isSimulated: false,
+    });
+    await expect(trading.simulatePositionOutcome(live.id, 'TAKE_PROFIT')).rejects.toThrow(/SIM/);
+    const still = await prisma.position.findUniqueOrThrow({ where: { id: live.id } });
+    expect(still.status).toBe('OPEN');
+  });
 
+  it('releases margin of a legacy SIM position (opened with a MARGIN_LOCK) without crediting its P&L', async () => {
+    // Recreate what the previous version did: open a funded LIVE position, then mark it SIM
+    const pos = await trading.openBotPosition({
+      rule: 'R1_ROUND50',
+      side: 'LONG',
+      entryPrice: '4500.00',
+      slDistanceUsd: 10,
+      tpDistanceUsd: 20,
+      setupTag: 'LegacySim',
+      entryNote: 'legacy',
+      timeExitAt: null,
+      isSimulated: false,
+    });
+    await prisma.position.update({ where: { id: pos.id }, data: { isSimulated: true } });
+
+    await trading.closePosition(pos.id, 'TAKE_PROFIT', '4520.00');
+    const after = await prisma.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
+    // Margin came back, the +2R simulated profit did not
+    expect(new Decimal(after.botBalanceThb.toString()).toFixed(4)).toBe('1000.0000');
+    await assertTrueDoubleEntryConservation();
+  });
+
+  it('enforces the live max-concurrent and no-opposite-side guards atomically inside the transaction', async () => {
+    const open = (side: 'LONG' | 'SHORT') =>
+      trading.openBotPosition({
+        rule: 'R1_ROUND50',
+        side,
+        entryPrice: '4500.00',
+        slDistanceUsd: 10,
+        tpDistanceUsd: 20,
+        setupTag: 'GuardRace',
+        entryNote: 'guard race',
+        timeExitAt: null,
+        isSimulated: false,
+        liveGuards: { maxOpenSameRule: 2, forbidOppositeBotSide: true },
+      });
+
+    // 6 concurrent LONG attempts: the row lock serialises them, so exactly 2 may succeed
+    const settled = await Promise.allSettled(Array.from({ length: 6 }, () => open('LONG')));
+    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(2);
+
+    await trading.resetAccount({ vaultThb: '1000.00', botThb: '1000.00', skimMode: 'HYBRID_50_50' });
+    await open('LONG');
+    await expect(open('SHORT')).rejects.toThrow(/opposite/);
+    await assertTrueDoubleEntryConservation();
+  });
+
+  it('rejects an unbalanced journal and any UPDATE at the database level (trigger guards)', async () => {
+    const journalId = `bad-journal-${Date.now()}`;
+    // A single +5 THB leg with no counter-leg: inserted fine, but the deferred trigger fails COMMIT
+    await expect(
+      prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`
+          INSERT INTO ledger_entries (id, journal_id, account_id, wallet, type, amount_thb, memo)
+          VALUES (${`bad-${Date.now()}`}, ${journalId}, ${PERSONAL_ACCOUNT_ID}, 'BOT_FREE', 'DEPOSIT', 5, 'unbalanced')`;
+      }),
+    ).rejects.toThrow(/Unbalanced ledger journal/);
+    expect(await prisma.ledgerEntry.count({ where: { journalId } })).toBe(0);
+
+    // Posted entries are immutable
+    const anyEntry = await prisma.ledgerEntry.findFirstOrThrow({ where: { accountId: PERSONAL_ACCOUNT_ID } });
+    await expect(
+      prisma.$executeRaw`UPDATE ledger_entries SET amount_thb = amount_thb + 1 WHERE id = ${anyEntry.id}`,
+    ).rejects.toThrow(/append-only/);
+    await assertTrueDoubleEntryConservation();
+  });
+
+  it('grants an atomic SET NX once-key to exactly one of 10 concurrent contenders', async () => {
     // Atomic once-key under 10 concurrent contenders -> exactly 1 winner
     const onceKey = `gt:test:once:${Date.now()}`;
     const results = await Promise.all(

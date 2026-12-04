@@ -8,6 +8,7 @@ import {
   computeTradeCostsUsd,
   evaluateProfitSkim,
   MacroRegime,
+  MAX_CONCURRENT_R1,
   QuantStatsSummary,
 } from './quant.util';
 
@@ -57,11 +58,26 @@ export interface ReplayResult {
   winRate: string;
   botQuant: QuantStatsSummary;
   shadowQuant: QuantStatsSummary;
+  /** Plain-language fill assumptions behind every number in this result. */
+  fillModel: string;
+  /**
+   * R1 entries whose SL or TP was inside the entry bar's range, so their outcome depends on the
+   * intrabar path convention rather than on observed prices (H1 data cannot resolve them).
+   */
+  intrabarAmbiguousEntries: number;
+  /**
+   * Randomisation test. Null hypothesis: "the bot's DIRECTION choice has no edge" — every real
+   * entry (same bar, same SL/TP/time exit) is replayed with a coin-flip direction. It says nothing
+   * about whether the entry timing or the price levels carry an edge.
+   */
   shadowMonteCarlo: {
-    seeds: number;
+    samples: number;
+    nullHypothesis: string;
     medianTotalR: string;
     p95TotalR: string;
     botBeatPct: string;
+    /** Share of random-direction runs that did at least as well as the bot (one-sided p-value). */
+    pValue: string;
   };
   edgeOverRandomR: string;
   mt5TotalR: string;
@@ -74,30 +90,34 @@ export interface ReplayResult {
   recentTrades: ReplayTradeRow[];
 }
 
-interface SimOpenPos {
+/** Everything needed to walk one position forward bar by bar (bot, shadow and Monte Carlo alike). */
+interface SimPathState {
   rule: StrategyRule;
   side: Side;
   entryPrice: number;
-  slDist: number;
   stopLoss: number;
   takeProfit: number;
   breakevenMoved: boolean;
-  openedTimeSec: number;
   timeExitSec: number;
+  /** Index of the H1 bar the position was opened on. */
+  openedBarIdx: number;
+  /**
+   * Fill price of an entry made INSIDE the opening bar (R1 level touch); null when the position
+   * was opened at the bar open (R3), in which case the whole opening bar is evaluated normally.
+   */
+  intrabarFill: number | null;
+}
+
+interface SimOpenPos extends SimPathState {
+  slDist: number;
+  openedTimeSec: number;
   riskUsd: Decimal;
   riskThb: Decimal;
   qtyOz: Decimal;
 }
 
-interface SimShadowPos {
-  rule: StrategyRule;
-  side: Side;
-  entryPrice: number;
+interface SimShadowPos extends SimPathState {
   slDist: number;
-  stopLoss: number;
-  takeProfit: number;
-  breakevenMoved: boolean;
-  timeExitSec: number;
 }
 
 /**
@@ -137,9 +157,115 @@ function buildD1MacroByDay(d1Bars: CandleBar[]): Map<string, MacroRegime> {
   return out;
 }
 
+type StopHit = { price: number; hit: 'SL' | 'TP' };
+
 /**
- * Pure bar-by-bar 60-Day H1 Historical Replay of R1 + R3 + Dual-Wallet + Profit Skim + Circuit Breaker.
- * Conservative intrabar assumption: if both SL and TP fall within the same H1 bar, SL triggers first.
+ * Price range a bar can still visit AFTER an entry filled at `fill` inside that bar.
+ * H1 bars do not record the order of their high and low, so the usual OHLC path convention is
+ * used: open nearer the low → open→low→high→close, otherwise open→high→low→close. Only the part
+ * of the path after it first reaches `fill` counts, so a low printed BEFORE a breakout entry is
+ * not mistaken for a stop-out. Validated against 1-minute bars (see docs/REPLAY.md).
+ */
+export function postEntryRange(bar: CandleBar, fill: number): { low: number; high: number } {
+  const lowFirst = bar.open - bar.low < bar.high - bar.open;
+  const path = lowFirst
+    ? [bar.open, bar.low, bar.high, bar.close]
+    : [bar.open, bar.high, bar.low, bar.close];
+  for (let s = 0; s < path.length - 1; s++) {
+    const a = path[s];
+    const b = path[s + 1];
+    if (fill >= Math.min(a, b) && fill <= Math.max(a, b)) {
+      const rest = [fill, ...path.slice(s + 1)];
+      return { low: Math.min(...rest), high: Math.max(...rest) };
+    }
+  }
+  return { low: bar.low, high: bar.high }; // fill outside the bar (should not happen): whole bar
+}
+
+/**
+ * SL/TP resolution on one H1 bar.
+ *  - If both SL and TP are reachable inside the bar, SL wins (the order inside the bar is unknown).
+ *  - A bar that OPENS beyond the stop fills at the open (gap slippage), not at the stop level.
+ *  - `intrabarFill` (entry bar of an R1 level touch): only the range after the entry counts
+ *    (postEntryRange); the stop fills at its level because the entry itself was inside the bar.
+ */
+export function resolveStopsOnBar(
+  side: Side,
+  stopLoss: number,
+  takeProfit: number,
+  bar: CandleBar,
+  intrabarFill: number | null = null,
+): StopHit | null {
+  const range = intrabarFill === null ? bar : postEntryRange(bar, intrabarFill);
+  const slHit = side === 'LONG' ? range.low <= stopLoss : range.high >= stopLoss;
+  if (slHit) {
+    if (intrabarFill !== null) return { price: stopLoss, hit: 'SL' };
+    const gapped = side === 'LONG' ? bar.open <= stopLoss : bar.open >= stopLoss;
+    return { price: gapped ? bar.open : stopLoss, hit: 'SL' };
+  }
+  const tpHit = side === 'LONG' ? range.high >= takeProfit : range.low <= takeProfit;
+  return tpHit ? { price: takeProfit, hit: 'TP' } : null;
+}
+
+/**
+ * Fill price for a breakout entry triggered at `level` on `bar`: if the bar opened beyond the
+ * level (a gap), the order fills at the open, never at the better level price.
+ */
+export function breakoutFillPrice(side: Side, level: number, bar: CandleBar): number {
+  return side === 'LONG' ? Math.max(level, bar.open) : Math.min(level, bar.open);
+}
+
+/**
+ * Advances one position by one H1 bar (mutates the breakeven stop) and returns the exit, if any.
+ * Order inside a bar: SL/TP (see resolveStopsOnBar) → R1 90%-to-TP breakeven → time exit.
+ * The breakeven move is skipped on an intrabar entry bar (kept conservative).
+ */
+function stepPositionOnBar(
+  p: SimPathState,
+  bar: CandleBar,
+  barIdx: number,
+): { price: number; reason: string } | null {
+  const entryFill = barIdx === p.openedBarIdx ? p.intrabarFill : null;
+  const intrabar = entryFill !== null;
+  const stop = resolveStopsOnBar(p.side, p.stopLoss, p.takeProfit, bar, entryFill);
+  if (stop) {
+    if (stop.hit === 'TP') return { price: stop.price, reason: 'TAKE_PROFIT' };
+    return { price: stop.price, reason: p.breakevenMoved ? 'BREAKEVEN_SL' : 'STOP_LOSS' };
+  }
+
+  if (p.rule === 'R1_ROUND50' && !p.breakevenMoved && !intrabar) {
+    const beThreshold =
+      p.side === 'LONG'
+        ? p.entryPrice + 0.9 * (p.takeProfit - p.entryPrice)
+        : p.entryPrice - 0.9 * (p.entryPrice - p.takeProfit);
+    if (p.side === 'LONG' ? bar.high >= beThreshold : bar.low <= beThreshold) {
+      p.stopLoss = p.entryPrice;
+      p.breakevenMoved = true;
+    }
+  }
+
+  if (bar.time + 3600 >= p.timeExitSec) return { price: bar.close, reason: 'TIME_EXIT' };
+  return null;
+}
+
+export const MONTE_CARLO_SAMPLES = 10_000;
+
+export const REPLAY_FILL_MODEL =
+  'H1 bars. R1 fills at the level (or the bar open if it gapped through); stops fill at the level ' +
+  '(or the open on a gap); SL beats TP inside one bar; on an R1 entry bar only the OHLC path after ' +
+  'the entry counts. No funding/swap, no partial fills.';
+
+/**
+ * Pure bar-by-bar H1 historical replay of R1 + R3 + dual wallet + profit skim + circuit breaker.
+ *
+ * Fill assumptions (deliberately pessimistic — H1 bars cannot show the order of prices inside a bar):
+ *  - R1 breakout entries fill at the level, or at the bar open when the bar gapped through it.
+ *  - Stops fill at the bar open when the bar gapped through them (losses can exceed 1R).
+ *  - SL beats TP when both are reachable inside the same bar.
+ *  - On an R1 entry bar only the price path AFTER the level touch counts (postEntryRange).
+ *  - R3 enters at the bar open, so its whole entry bar is evaluated normally.
+ *  - The R1 level is consumed even when the max-2 guard (MAX_CONCURRENT_R1) blocks the entry, same as live.
+ * Results are a research aid, not a forecast: no funding/swap, no partial fills, H1 resolution only.
  */
 export function runHistoricalReplay(
   h1Bars: CandleBar[],
@@ -177,6 +303,7 @@ export function runHistoricalReplay(
   let runShadowR = 0;
 
   const trades: ReplayTradeRow[] = [];
+  let intrabarAmbiguousEntries = 0;
 
   // Daily state
   let currentDayKey = '';
@@ -216,7 +343,8 @@ export function runHistoricalReplay(
     runBotR += rVal;
     pushPoint(botCurve, barTimeSec, runBotR);
 
-    botFree = Decimal.max(new Decimal(0), botFree.plus(pos.riskThb).plus(netThb));
+    // No clamping: a gapped stop can lose more than the 1R margin, and that loss must show
+    botFree = botFree.plus(pos.riskThb).plus(netThb);
     const locked = openPos.reduce((acc, p) => acc.plus(p.riskThb), new Decimal(0));
     const realizedBeforeSkim = botFree.plus(locked);
 
@@ -228,8 +356,10 @@ export function runHistoricalReplay(
     );
     let skimmed = new Decimal(0);
     if (skim.triggered) {
-      hwm = skim.newHighWaterMarkThb;
-      if (skim.toVaultThb.gt(0) && botFree.gte(skim.toVaultThb)) {
+      if (skim.toVaultThb.isZero()) {
+        hwm = skim.newHighWaterMarkThb; // COMPOUND: the mark advances, nothing moves
+      } else if (botFree.gte(skim.toVaultThb)) {
+        hwm = skim.newHighWaterMarkThb; // advance ONLY when the skim really happens (same as live)
         skimmed = skim.toVaultThb;
         botFree = botFree.minus(skimmed);
         vault = vault.plus(skimmed);
@@ -266,10 +396,11 @@ export function runHistoricalReplay(
     });
   };
 
-  // Track both LONG and SHORT hypothetical outcomes at every entry bar for 100-seed Monte Carlo shadow baseline
+  // Every real bot entry, so the Monte Carlo baseline can replay it with a random direction
   const mcEntrySnapshots: Array<{
     rule: StrategyRule;
     entryBarIdx: number;
+    intrabarFill: number | null;
     rawEntry: number;
     slDist: number;
     tpDist: number;
@@ -285,6 +416,7 @@ export function runHistoricalReplay(
     barTimeSec: number,
     timeExitSec: number,
     barIdx: number,
+    intrabarEntry: boolean,
   ) => {
     if (cbTripped) return;
     const locked = openPos.reduce((acc, p) => acc.plus(p.riskThb), new Decimal(0));
@@ -310,6 +442,8 @@ export function runHistoricalReplay(
       breakevenMoved: false,
       openedTimeSec: barTimeSec,
       timeExitSec,
+      openedBarIdx: barIdx,
+      intrabarFill: intrabarEntry ? rawEntry : null,
       riskUsd,
       riskThb,
       qtyOz,
@@ -318,6 +452,7 @@ export function runHistoricalReplay(
     mcEntrySnapshots.push({
       rule,
       entryBarIdx: barIdx,
+      intrabarFill: intrabarEntry ? rawEntry : null,
       rawEntry,
       slDist,
       tpDist,
@@ -336,7 +471,46 @@ export function runHistoricalReplay(
       takeProfit: shSide === 'LONG' ? shEntry + tpDist : shEntry - tpDist,
       breakevenMoved: false,
       timeExitSec,
+      openedBarIdx: barIdx,
+      intrabarFill: intrabarEntry ? rawEntry : null,
     });
+  };
+
+  /**
+   * Walks bot + shadow positions through bar `barIdx`. `entryBarOnly` = true handles only the
+   * positions opened on this very bar (called after the entry rules ran); false handles the rest.
+   */
+  const manageBar = (barIdx: number, entryBarOnly: boolean) => {
+    const bar = h1Bars[barIdx];
+    for (let idx = openPos.length - 1; idx >= 0; idx--) {
+      const p = openPos[idx];
+      if ((p.openedBarIdx === barIdx) !== entryBarOnly) continue;
+      if (entryBarOnly && p.intrabarFill !== null) {
+        const inRange = (px: number) => bar.low <= px && px <= bar.high;
+        if (inRange(p.stopLoss) || inRange(p.takeProfit)) intrabarAmbiguousEntries += 1;
+      }
+      const exit = stepPositionOnBar(p, bar, barIdx);
+      if (exit) closeSimPos(idx, exit.price, exit.reason, bar.time);
+    }
+
+    for (let idx = openShadows.length - 1; idx >= 0; idx--) {
+      const sh = openShadows[idx];
+      if ((sh.openedBarIdx === barIdx) !== entryBarOnly) continue;
+      const exit = stepPositionOnBar(sh, bar, barIdx);
+      if (!exit) continue;
+      openShadows.splice(idx, 1);
+      const diff = sh.side === 'LONG' ? exit.price - sh.entryPrice : sh.entryPrice - exit.price;
+      const { activeCostUsd } = computeTradeCostsUsd(
+        cfg.costModel,
+        String(sh.entryPrice),
+        String(exit.price),
+        '1',
+      );
+      const rVal = sh.slDist > 0 ? (diff - Number(activeCostUsd.toString())) / sh.slDist : 0;
+      shadowRValues.push(rVal);
+      runShadowR += rVal;
+      pushPoint(shadowCurve, bar.time, runShadowR);
+    }
   };
 
   // Start after warmup (20 bars) so Wilder ATR14 is always populated
@@ -360,77 +534,8 @@ export function runHistoricalReplay(
       r1Used.clear();
     }
 
-    // 1. Manage existing open Bot positions on this H1 bar
-    for (let idx = openPos.length - 1; idx >= 0; idx--) {
-      const p = openPos[idx];
-      // Conservative intrabar order: SL check first, then BE move, then TP, then Time Exit
-      const slHit = p.side === 'LONG' ? bar.low <= p.stopLoss : bar.high >= p.stopLoss;
-      const tpHit = p.side === 'LONG' ? bar.high >= p.takeProfit : bar.low <= p.takeProfit;
-
-      if (slHit) {
-        closeSimPos(idx, p.stopLoss, p.breakevenMoved ? 'BREAKEVEN_SL' : 'STOP_LOSS', bar.time);
-        continue;
-      }
-      if (tpHit) {
-        closeSimPos(idx, p.takeProfit, 'TAKE_PROFIT', bar.time);
-        continue;
-      }
-
-      // Check 90%-to-TP Breakeven for R1
-      if (p.rule === 'R1_ROUND50' && !p.breakevenMoved) {
-        const beThreshold =
-          p.side === 'LONG'
-            ? p.entryPrice + 0.9 * (p.takeProfit - p.entryPrice)
-            : p.entryPrice - 0.9 * (p.entryPrice - p.takeProfit);
-        const reachedBe = p.side === 'LONG' ? bar.high >= beThreshold : bar.low <= beThreshold;
-        if (reachedBe) {
-          p.stopLoss = p.entryPrice;
-          p.breakevenMoved = true;
-        }
-      }
-
-      if (bar.time + 3600 >= p.timeExitSec) {
-        closeSimPos(idx, bar.close, 'TIME_EXIT', bar.time);
-      }
-    }
-
-    // 2. Manage open Shadow Random positions
-    for (let idx = openShadows.length - 1; idx >= 0; idx--) {
-      const sh = openShadows[idx];
-      const slHit = sh.side === 'LONG' ? bar.low <= sh.stopLoss : bar.high >= sh.stopLoss;
-      const tpHit = sh.side === 'LONG' ? bar.high >= sh.takeProfit : bar.low <= sh.takeProfit;
-      let exitPx: number | null = null;
-      if (slHit) exitPx = sh.stopLoss;
-      else if (tpHit) exitPx = sh.takeProfit;
-      else {
-        if (sh.rule === 'R1_ROUND50' && !sh.breakevenMoved) {
-          const beTh =
-            sh.side === 'LONG'
-              ? sh.entryPrice + 0.9 * (sh.takeProfit - sh.entryPrice)
-              : sh.entryPrice - 0.9 * (sh.entryPrice - sh.takeProfit);
-          if (sh.side === 'LONG' ? bar.high >= beTh : bar.low <= beTh) {
-            sh.stopLoss = sh.entryPrice;
-            sh.breakevenMoved = true;
-          }
-        }
-        if (bar.time + 3600 >= sh.timeExitSec) exitPx = bar.close;
-      }
-
-      if (exitPx !== null) {
-        openShadows.splice(idx, 1);
-        const diff = sh.side === 'LONG' ? exitPx - sh.entryPrice : sh.entryPrice - exitPx;
-        const { activeCostUsd } = computeTradeCostsUsd(
-          cfg.costModel,
-          String(sh.entryPrice),
-          String(exitPx),
-          '1',
-        );
-        const rVal = sh.slDist > 0 ? (diff - Number(activeCostUsd.toString())) / sh.slDist : 0;
-        shadowRValues.push(rVal);
-        runShadowR += rVal;
-        pushPoint(shadowCurve, bar.time, runShadowR);
-      }
-    }
+    // 1–2. Manage positions opened on EARLIER bars (this bar's entries are handled after step 5)
+    manageBar(i, false);
 
     if (!isWeekday || cbTripped) continue;
 
@@ -461,6 +566,7 @@ export function runHistoricalReplay(
             bar.time,
             dayStartSec + 20 * 3600,
             i,
+            false,
           );
         }
       }
@@ -468,39 +574,39 @@ export function runHistoricalReplay(
 
     // 5. Evaluate R1 Breakout during 07:00–17:59 UTC
     if (cfg.r1Enabled && r1Levels && utcHour >= 7 && utcHour <= 17) {
-      const openR1Count = openPos.filter((p) => p.rule === 'R1_ROUND50').length;
-      if (openR1Count < 2 && bar.high >= r1Buy && !r1Used.has(r1Buy)) {
+      let r1Side: Side | null = null;
+      let trig = 0;
+      if (bar.high >= r1Buy && !r1Used.has(r1Buy)) {
+        r1Side = 'LONG';
+        trig = r1Buy;
         r1Used.add(r1Buy);
-        const trig = r1Buy;
         r1Buy += 50;
-        const exitSec = Math.min(bar.time + 6 * 3600, dayStartSec + 19 * 3600 + 55 * 60);
-        openSimPair(
-          'R1_ROUND50',
-          'LONG',
-          trig,
-          r1Levels.slDistance,
-          r1Levels.tpDistance,
-          bar.time,
-          exitSec,
-          i,
-        );
-      } else if (openR1Count < 2 && bar.low <= r1Sell && !r1Used.has(r1Sell)) {
+      } else if (bar.low <= r1Sell && !r1Used.has(r1Sell)) {
+        r1Side = 'SHORT';
+        trig = r1Sell;
         r1Used.add(r1Sell);
-        const trig = r1Sell;
         r1Sell -= 50;
+      }
+      // Same as live: the touched level is consumed even when the concurrency guard blocks the entry
+      const openR1Count = openPos.filter((p) => p.rule === 'R1_ROUND50').length;
+      if (r1Side && openR1Count < MAX_CONCURRENT_R1) {
         const exitSec = Math.min(bar.time + 6 * 3600, dayStartSec + 19 * 3600 + 55 * 60);
         openSimPair(
           'R1_ROUND50',
-          'SHORT',
-          trig,
+          r1Side,
+          breakoutFillPrice(r1Side, trig, bar),
           r1Levels.slDistance,
           r1Levels.tpDistance,
           bar.time,
           exitSec,
           i,
+          true,
         );
       }
     }
+
+    // 6. Positions opened on THIS bar: R1 (intrabar) uses the post-entry path, R3 (at the open) the whole bar
+    manageBar(i, true);
   }
 
   // Mark any remaining open position at the final bar close so ending equity is exact
@@ -509,37 +615,26 @@ export function runHistoricalReplay(
     closeSimPos(openPos.length - 1, finalBar.close, 'TIME_EXIT', finalBar.time);
   }
 
-  // Evaluate 100-seed Monte Carlo Random Direction Baseline over the exact same entry bars
+  // Randomisation test: every real entry replayed with LONG and with SHORT under the same bar rules
   const simSideR = (snap: (typeof mcEntrySnapshots)[number], side: Side): number => {
     const halfSpread = cfg.costModel === 'MT5_RAW' ? 0.125 : snap.rawEntry * 0.001;
     const entry = side === 'LONG' ? snap.rawEntry + halfSpread : snap.rawEntry - halfSpread;
-    let sl = side === 'LONG' ? entry - snap.slDist : entry + snap.slDist;
-    const tp = side === 'LONG' ? entry + snap.tpDist : entry - snap.tpDist;
-    let beMoved = false;
+    const path: SimPathState = {
+      rule: snap.rule,
+      side,
+      entryPrice: entry,
+      stopLoss: side === 'LONG' ? entry - snap.slDist : entry + snap.slDist,
+      takeProfit: side === 'LONG' ? entry + snap.tpDist : entry - snap.tpDist,
+      breakevenMoved: false,
+      timeExitSec: snap.timeExitSec,
+      openedBarIdx: snap.entryBarIdx,
+      intrabarFill: snap.intrabarFill,
+    };
     let exitPx = finalBar ? finalBar.close : entry;
-
-    for (let k = snap.entryBarIdx + 1; k < h1Bars.length; k++) {
-      const b = h1Bars[k];
-      const slHit = side === 'LONG' ? b.low <= sl : b.high >= sl;
-      const tpHit = side === 'LONG' ? b.high >= tp : b.low <= tp;
-      if (slHit) {
-        exitPx = sl;
-        break;
-      }
-      if (tpHit) {
-        exitPx = tp;
-        break;
-      }
-      if (snap.rule === 'R1_ROUND50' && !beMoved) {
-        const beTh =
-          side === 'LONG' ? entry + 0.9 * (tp - entry) : entry - 0.9 * (entry - tp);
-        if (side === 'LONG' ? b.high >= beTh : b.low <= beTh) {
-          sl = entry;
-          beMoved = true;
-        }
-      }
-      if (b.time + 3600 >= snap.timeExitSec) {
-        exitPx = b.close;
+    for (let k = snap.entryBarIdx; k < h1Bars.length; k++) {
+      const exit = stepPositionOnBar(path, h1Bars[k], k);
+      if (exit) {
+        exitPx = exit.price;
         break;
       }
     }
@@ -553,13 +648,12 @@ export function runHistoricalReplay(
     shortR: simSideR(s, 'SHORT'),
   }));
 
-  const mcSeeds = 100;
+  const mcRng = createSeededRng(100003);
   const mcTotals: number[] = [];
-  for (let s = 0; s < mcSeeds; s++) {
-    const r = createSeededRng(100003 + s * 7919);
+  for (let s = 0; s < MONTE_CARLO_SAMPLES; s++) {
     let tot = 0;
     for (const pair of pairedOutcomes) {
-      tot += r() < 0.5 ? pair.longR : pair.shortR;
+      tot += mcRng() < 0.5 ? pair.longR : pair.shortR;
     }
     mcTotals.push(tot);
   }
@@ -568,8 +662,13 @@ export function runHistoricalReplay(
   const mcP95 = mcTotals.length > 0 ? mcTotals[Math.floor(mcTotals.length * 0.95)] : 0;
 
   const botQuant = computeQuantStats(botRValues);
-  const botTotalNum = Number(botQuant.totalR);
-  const beatCount = mcTotals.filter((v) => botTotalNum > v).length;
+  // Compare unrounded totals (botQuant.totalR is a display string)
+  const botTotalNum = botRValues.reduce((acc, r) => acc + r, 0);
+  const EPS = 1e-9;
+  const beatCount = mcTotals.filter((v) => botTotalNum > v + EPS).length;
+  const atLeastAsGood = mcTotals.filter((v) => v >= botTotalNum - EPS).length;
+  // (k + 1) / (n + 1): never reports p = 0 from a finite sample
+  const pValue = (atLeastAsGood + 1) / (MONTE_CARLO_SAMPLES + 1);
   const shadowQuant = computeQuantStats(shadowRValues);
   const totalTrades = botRValues.length;
   const startBar = h1Bars[startIndex] ?? h1Bars[0];
@@ -596,11 +695,16 @@ export function runHistoricalReplay(
     winRate: totalTrades > 0 ? ((wins / totalTrades) * 100).toFixed(1) : '0.0',
     botQuant,
     shadowQuant,
+    fillModel: REPLAY_FILL_MODEL,
+    intrabarAmbiguousEntries,
     shadowMonteCarlo: {
-      seeds: mcSeeds,
+      samples: MONTE_CARLO_SAMPLES,
+      nullHypothesis:
+        'Same entries, same exits, coin-flip direction (tests direction choice only, not entry timing)',
       medianTotalR: mcMedian.toFixed(2),
       p95TotalR: mcP95.toFixed(2),
-      botBeatPct: ((beatCount / mcSeeds) * 100).toFixed(0),
+      botBeatPct: ((beatCount / MONTE_CARLO_SAMPLES) * 100).toFixed(1),
+      pValue: pValue.toFixed(4),
     },
     edgeOverRandomR: (botTotalNum - mcMedian).toFixed(2),
     mt5TotalR: mt5TotalR.toFixed(2),
